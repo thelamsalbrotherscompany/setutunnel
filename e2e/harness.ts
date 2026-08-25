@@ -96,5 +96,3 @@ window.__setu = {
 
 const status = document.getElementById('status')
 if (status) status.textContent = 'ready'
-
-export {}
