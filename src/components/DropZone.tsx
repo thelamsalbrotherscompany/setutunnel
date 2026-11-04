@@ -25,7 +25,8 @@ export function DropZone({ onFiles }: { onFiles: (files: File[]) => void }) {
       <div
         role="button"
         tabIndex={0}
-        aria-label="Choose files to send"
+        // No aria-label: the accessible name comes from the visible text, so
+        // voice-control users can say what they see (WCAG 2.5.3 Label in Name).
         onClick={pickFiles}
         onKeyDown={(event) => {
           if (event.key === 'Enter' || event.key === ' ') {
