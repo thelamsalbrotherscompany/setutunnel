@@ -1,7 +1,7 @@
-import { mod } from '@noble/curves/abstract/modular'
-import { bytesToNumberLE, numberToBytesLE } from '@noble/curves/abstract/utils'
-import { ed25519, RistrettoPoint } from '@noble/curves/ed25519'
-import { sha256, sha512 } from '@noble/hashes/sha2'
+import { mod } from '@noble/curves/abstract/modular.js'
+import { ristretto255, ristretto255_hasher } from '@noble/curves/ed25519.js'
+import { bytesToNumberLE, numberToBytesLE } from '@noble/curves/utils.js'
+import { sha256, sha512 } from '@noble/hashes/sha2.js'
 import { concatBytes, u64be, utf8 } from './bytes'
 
 /**
@@ -30,12 +30,21 @@ import { concatBytes, u64be, utf8 } from './bytes'
  * S then feeds the SAME key schedule as Link/QR mode (deriveSession + SAS).
  */
 
-const L = ed25519.CURVE.n
+const RistrettoPoint = ristretto255.Point
+const L = RistrettoPoint.Fn.ORDER
 const G = RistrettoPoint.BASE
 
-/** Hash a fixed label onto the ristretto255 group (nobody knows its dlog / G). */
+/**
+ * Hash a fixed label onto the ristretto255 group (nobody knows its dlog / G).
+ * RFC 9496 §4.3.4 element derivation over 64 uniform bytes (SHA-512). This is
+ * `deriveToCurve` in @noble/curves v2 — NOT v2's `hashToCurve`, which is the
+ * RFC 9380 DST construction and would yield different M/N (golden-vector'd).
+ */
 function hashToPoint(label: string) {
-  return RistrettoPoint.hashToCurve(sha512(utf8(label)))
+  if (!ristretto255_hasher.deriveToCurve) {
+    throw new Error('spake2: ristretto255 element derivation unavailable')
+  }
+  return ristretto255_hasher.deriveToCurve(sha512(utf8(label)))
 }
 const M = hashToPoint('setu/spake2/M/v1')
 const N = hashToPoint('setu/spake2/N/v1')
@@ -87,7 +96,7 @@ export function startSpake2(
 ): Spake2Start {
   const w = passwordScalar(code)
   const mask = role === 'A' ? M : N
-  const message = G.multiply(scalar).add(mask.multiply(w)).toRawBytes()
+  const message = G.multiply(scalar).add(mask.multiply(w)).toBytes()
   return { state: { role, w, x: scalar, myMessage: message }, message }
 }
 
@@ -106,8 +115,8 @@ export function finishSpake2(
   state: Spake2State,
   peerMessage: Uint8Array,
 ): Uint8Array {
-  // fromHex validates canonical ristretto encoding; reject the identity too.
-  const peerPoint = RistrettoPoint.fromHex(peerMessage)
+  // fromBytes validates canonical ristretto encoding; reject the identity too.
+  const peerPoint = RistrettoPoint.fromBytes(peerMessage)
   if (peerPoint.equals(RistrettoPoint.ZERO)) {
     throw new Error('spake2: peer sent the identity element')
   }
@@ -125,11 +134,11 @@ export function finishSpake2(
   const pB = state.role === 'A' ? peerMessage : state.myMessage
 
   const transcript = concatBytes(
-    field(M.toRawBytes()),
-    field(N.toRawBytes()),
+    field(M.toBytes()),
+    field(N.toBytes()),
     field(pA),
     field(pB),
-    field(shared.toRawBytes()),
+    field(shared.toBytes()),
     field(numberToBytesLE(state.w, 32)),
   )
   return sha256(transcript)

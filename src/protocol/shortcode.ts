@@ -1,4 +1,4 @@
-import { sha256 } from '@noble/hashes/sha2'
+import { sha256 } from '@noble/hashes/sha2.js'
 
 /**
  * Short-code pairing (CLAUDE.md §4.3, short-code mode). A code looks like

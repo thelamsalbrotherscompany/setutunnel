@@ -1,4 +1,4 @@
-import { x25519 } from '@noble/curves/ed25519'
+import { x25519 } from '@noble/curves/ed25519.js'
 
 /**
  * Ephemeral X25519 keypairs give the session forward secrecy (CLAUDE.md §4.3):
