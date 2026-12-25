@@ -17,10 +17,10 @@ Use **Bun**, never npm/pnpm (`bun.lock` is the lockfile).
 - `bun run lint` — Oxlint (`.oxlintrc.json`; plugins `react`/`typescript`/`oxc`; type-aware rules off).
 - `bun run format` — Biome `check --write` = format **and** import/export sorting. Biome's linter is disabled; Oxlint is the linter. `format:check` verifies without writing.
 - `bun run signaling:smoke` / `bun run signaling:client-smoke` — headless Bun checks of the relay server and of the real `SignalingClient` against it.
-- `bun run signaling:cf:dev` — the Cloudflare Worker signaling in local `workerd` (`:8788`). `signaling:cf:deploy` / `pages:deploy` ship it; full recipes in [DEPLOY.md](DEPLOY.md).
+- `bun run signaling:cf:dev` — the Cloudflare Worker signaling in local `workerd` (`:8788`). Needs **Node on `PATH`** (`bun run` then uses it): Wrangler's dev proxy can't run under Bun and answers every request with a 503. `signaling:cf:deploy` / `pages:deploy` ship it; full recipes in [DEPLOY.md](DEPLOY.md).
 - `bun scripts/gen-crypto-vectors.ts` — prints the locked crypto known-answer vectors; paste them into the matching `*.test.ts` **only** after an intentional crypto change (§9). `bun scripts/gen-pwa-icons.ts` rasterizes `public/pwa-icon.svg` → PWA/apple icons.
 
-**CI** (`.github/workflows/ci.yml`): `typecheck → lint → format:check → test:run → build`. The E2E job is disabled (`if: false`), so run `bun run test:e2e` locally for anything touching WebRTC, the UI flow, or the file sinks.
+**CI** (`.github/workflows/ci.yml`): `bun audit` (high+) `→ typecheck → lint → format:check → test:run → build`. The E2E job is disabled (`if: false`), so run `bun run test:e2e` locally for anything touching WebRTC, the UI flow, or the file sinks.
 
 ## Before you change anything
 
@@ -86,6 +86,10 @@ Signaling   src/signaling/ — protocol (parseClientMessage) · rooms (RoomManag
 - **The sender must NOT close its `RTCPeerConnection` when `sendFile` resolves** — that only means frames are *buffered*, not delivered; closing drops the in-flight tail. It closes on navigation/teardown.
 - **The sender is untrusted:** the receiver re-runs `validateManifest` (caps + `sanitizePath`, fail-closed) on the incoming manifest, checks each file's byte count against it, and rejects a duplicate/late `manifest` (only valid while `connecting`).
 - **Streaming sinks are opened inside the Accept user gesture** (`beginAccept`) — `showSaveFilePicker` requires one. Zip entry boundaries (`advanceStreamedZip`: synchronous `endFile`→`startFile`) depend on the serialized receiver. Any failure `abort()`s the sink so no partial output is left.
+- **Consent is enforced in the controller, not just the UI (§4.7):** any data frame arriving before our `accept` goes out (or after a decline) fails closed (`assertConsent`). Without it a modified sender could stream right after its manifest and have the file saved unprompted.
+- **Decline flushes before closing:** `close()` drops in-flight frames, so `decline()` sends `reject`, waits briefly, *then* tears down — otherwise the sender sits on "consent" until ICE gives up.
+- **Every handshake wait races signaling loss** (`signalingLoss` in `orchestrator.ts`): peer left (e.g. a mistyped code), room expired, socket dropped. Never await the peer bare — the sender would hang on "waiting" forever.
+- **One room per signaling peer:** `RoomManager` rejects a second `create`/`join`; otherwise the earlier room is orphaned, and permanently if the peer had joined it itself.
 - **Double-accept guard:** idempotent `accept()` + the sender's `sending` flag + disabled consent buttons, so a duplicate accept can't start interleaved send loops.
 - **Teardown** (`useTeardownOnUnload`) runs `controller.dispose()` on `pagehide`/`beforeunload` — deliberately **not** on React unmount, so a StrictMode remount can't kill a live transfer. `dispose()` is idempotent: closes the peer connection, aborts streamed output, zeroizes `S`, drops plaintext buffers.
 - **`connect()` takes its own copy of `S`** (so teardown's zeroize can't corrupt an in-flight handshake) and zeroizes the SPAKE2-derived `S` after `deriveSession`.
