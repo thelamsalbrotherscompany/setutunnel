@@ -22,6 +22,11 @@
  * Deploy: `bun run signaling:cf:deploy`. Local dev: `bun run signaling:cf:dev`.
  */
 import {
+  corsHeaders,
+  originAllowed,
+  originBlocked,
+} from '../../src/signaling/origin'
+import {
   parseClientMessage,
   type ServerMessage,
 } from '../../src/signaling/protocol'
@@ -138,12 +143,11 @@ export default {
     // Ephemeral TURN credentials (§5) — enabled only when TURN_URLS + the
     // TURN_SECRET Wrangler secret are set. See src/signaling/turn.ts.
     if (url.pathname === '/turn') {
-      const cors = {
-        'access-control-allow-origin': corsOrigin(
-          request.headers.get('Origin'),
-          env.ALLOWED_ORIGINS,
-        ),
+      const origin = request.headers.get('Origin')
+      if (originBlocked(origin, env.ALLOWED_ORIGINS)) {
+        return new Response('origin not allowed', { status: 403 })
       }
+      const cors = corsHeaders(origin, env.ALLOWED_ORIGINS)
       const payload = await buildTurnPayload(
         {
           urls: env.TURN_URLS,
@@ -173,20 +177,4 @@ export default {
       status: 426,
     })
   },
-}
-
-/** No allowlist configured ⇒ open. Otherwise the Origin must match exactly. */
-function originAllowed(origin: string | null, allowed?: string): boolean {
-  if (!allowed) return true
-  if (!origin) return false
-  return allowed.split(',').some((entry) => entry.trim() === origin)
-}
-
-/** CORS origin for the `/turn` GET: echo an allowed origin, else `*`/`null`. */
-function corsOrigin(origin: string | null, allowed?: string): string {
-  if (!allowed) return '*'
-  if (origin && allowed.split(',').some((entry) => entry.trim() === origin)) {
-    return origin
-  }
-  return 'null'
 }

@@ -84,6 +84,27 @@ c.close()
 b.close()
 assert((await a.next()).type === 'peer-left', 'A is told the peer left')
 
-console.log('SMOKE OK — signaling create/join/relay/room-full/peer-left')
+// With an allowlist set, a foreign origin must not get a socket (or TURN creds).
+process.env.ALLOWED_ORIGINS = 'https://app.example'
+function opens(origin: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const ws = new WebSocket(url, { headers: { origin } })
+    ws.addEventListener('open', () => {
+      ws.close()
+      resolve(true)
+    })
+    ws.addEventListener('error', () => resolve(false))
+  })
+}
+assert(await opens('https://app.example'), 'allowed origin connects')
+assert(!(await opens('https://evil.example')), 'foreign origin is refused')
+const turn = await fetch(`http://localhost:${server.port}/turn`, {
+  headers: { origin: 'https://evil.example' },
+})
+assert(turn.status === 403, 'foreign origin is refused TURN credentials')
+
+console.log(
+  'SMOKE OK — signaling create/join/relay/room-full/peer-left/origins',
+)
 server.stop(true)
 process.exit(0)

@@ -10,23 +10,17 @@
  * verified by `signaling/smoke.ts` rather than the Vite/tsc pipeline.
  */
 import {
+  corsHeaders,
+  originAllowed,
+  originBlocked,
+} from '../src/signaling/origin'
+import {
+  MAX_RELAY_PAYLOAD,
   parseClientMessage,
   type ServerMessage,
 } from '../src/signaling/protocol'
 import { RoomManager, type SignalingPeer } from '../src/signaling/rooms'
 import { buildTurnPayload } from '../src/signaling/turn'
-
-/**
- * CORS for the `/turn` GET: the app is usually on a different origin than the
- * signaling host. Echo an allowed origin (or `*` when no allowlist is set).
- */
-function corsOrigin(origin: string | null, allowed?: string): string {
-  if (!allowed) return '*'
-  if (origin && allowed.split(',').some((entry) => entry.trim() === origin)) {
-    return origin
-  }
-  return 'null'
-}
 
 interface WsData {
   peer: SignalingPeer
@@ -40,6 +34,8 @@ export function startSignalingServer(port = 8787) {
     port,
     async fetch(req, srv) {
       const url = new URL(req.url)
+      const origin = req.headers.get('origin')
+      const allowed = process.env.ALLOWED_ORIGINS
       if (url.pathname === '/health') {
         return new Response('ok', { headers: { 'content-type': 'text/plain' } })
       }
@@ -47,12 +43,10 @@ export function startSignalingServer(port = 8787) {
       // TURN_SECRET are set. The secret stays server-side; the client gets a
       // short-lived credential. See src/signaling/turn.ts.
       if (url.pathname === '/turn') {
-        const cors = {
-          'access-control-allow-origin': corsOrigin(
-            req.headers.get('origin'),
-            process.env.ALLOWED_ORIGINS,
-          ),
+        if (originBlocked(origin, allowed)) {
+          return new Response('origin not allowed', { status: 403 })
         }
+        const cors = corsHeaders(origin, allowed)
         const payload = await buildTurnPayload(
           {
             urls: process.env.TURN_URLS,
@@ -71,6 +65,12 @@ export function startSignalingServer(port = 8787) {
         }
         return Response.json(payload, { headers: cors })
       }
+      if (
+        req.headers.get('upgrade')?.toLowerCase() === 'websocket' &&
+        !originAllowed(origin, allowed)
+      ) {
+        return new Response('origin not allowed', { status: 403 })
+      }
       const peer: SignalingPeer = {
         id: `p${nextId++}`,
         send: () => {}, // bound to this socket in `open`
@@ -81,6 +81,8 @@ export function startSignalingServer(port = 8787) {
       })
     },
     websocket: {
+      // Refuse oversized frames before they are buffered and parsed.
+      maxPayloadLength: 2 * MAX_RELAY_PAYLOAD,
       open(ws) {
         ws.data.peer.send = (message: ServerMessage) => {
           ws.send(JSON.stringify(message))
