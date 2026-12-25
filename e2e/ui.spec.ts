@@ -689,3 +689,60 @@ test('a short-code clash gets a fresh code that still pairs', async ({
 
   await Promise.all(ctxs.map((ctx) => ctx.close()))
 })
+
+/** Both screens stay on for the whole session, and only for the session. */
+test('keeps the screen awake while a tunnel is live', async ({ browser }) => {
+  const ctxs = await Promise.all([browser.newContext(), browser.newContext()])
+  const [sender, receiver] = await Promise.all(ctxs.map((c) => c.newPage()))
+  if (!sender || !receiver) throw new Error('missing page')
+
+  for (const page of [sender, receiver]) {
+    await page.addInitScript(() => {
+      const counter = { held: 0 }
+      Object.assign(window, { wake: counter })
+      Object.defineProperty(navigator, 'wakeLock', {
+        value: {
+          request: async () => {
+            counter.held++
+            const lock = new EventTarget()
+            return Object.assign(lock, {
+              release: async () => {
+                counter.held--
+                lock.dispatchEvent(new Event('release'))
+              },
+            })
+          },
+        },
+      })
+    })
+  }
+  const held = (page: typeof sender) => () =>
+    page.evaluate(
+      () => (window as unknown as { wake: { held: number } }).wake.held,
+    )
+
+  await sender.goto('/')
+  await sender.getByTestId('file-input').setInputFiles({
+    name: 'awake.txt',
+    mimeType: 'text/plain',
+    buffer: Buffer.from('hello'),
+  })
+  expect(await held(sender)()).toBe(0) // still just picking files
+  await sender.getByTestId('send-files').click()
+  const link = await sender
+    .getByTestId('pairing-link')
+    .textContent({ timeout: 15_000 })
+  if (!link) throw new Error('no pairing link appeared')
+  await expect.poll(held(sender)).toBe(1) // showing the QR code
+
+  await receiver.goto(link)
+  await expect(receiver.getByTestId('accept')).toBeVisible({ timeout: 20_000 })
+  await expect.poll(held(receiver)).toBe(1)
+  await receiver.getByTestId('accept').click()
+
+  await expect(sender.getByText('Delivered!')).toBeVisible({ timeout: 20_000 })
+  await expect.poll(held(sender)).toBe(0)
+  await expect.poll(held(receiver)).toBe(0)
+
+  await Promise.all(ctxs.map((ctx) => ctx.close()))
+})

@@ -98,6 +98,7 @@ Signaling   src/signaling/ — protocol (parseClientMessage) · rooms (RoomManag
 - **The receiver's last message flushes before closing** (`sendLastThenClose`): `close()` drops in-flight frames, so `reject`/`received` is sent, given a moment, *then* we tear down — otherwise the sender sits on "consent" until ICE gives up.
 - **Every handshake wait races signaling loss** (`signalingLoss` in `orchestrator.ts`): peer left (e.g. a mistyped code), room expired, socket dropped. Never await the peer bare — the sender would hang on "waiting" forever.
 - **One room per signaling peer:** `RoomManager` rejects a second `create`/`join`; otherwise the earlier room is orphaned, and permanently if the peer had joined it itself.
+- **Screen wake lock** (`lib/wake-lock.ts`, held by `Stage` from pairing until the outcome): browsers silently drop it whenever the page is hidden, so it's re-requested on return, and on a tap after a refusal. Needs HTTPS or localhost; elsewhere it's a no-op.
 - **Double-accept guard:** idempotent `accept()` + the sender's `sending` flag + disabled consent buttons, so a duplicate accept can't start interleaved send loops.
 - **Teardown** (`useTeardownOnUnload`) runs `controller.dispose()` on `pagehide`/`beforeunload` — deliberately **not** on React unmount, so a StrictMode remount can't kill a live transfer. `dispose()` is idempotent: closes the peer connection, aborts streamed output, zeroizes `S`, drops plaintext buffers.
 - **`connect()` takes its own copy of `S`** (so teardown's zeroize can't corrupt an in-flight handshake) and zeroizes the SPAKE2-derived `S` after `deriveSession`.
@@ -125,7 +126,7 @@ Signaling servers (both runtimes): `ALLOWED_ORIGINS` (optional origin allowlist 
 
 - **Resumable transfers** — no ACK window, no ICE restart; a drop ends the transfer with an error.
 - **Whole-file SHA-256 in `EOF`** — `EofMessage` is defined in `protocol/messages.ts` (and used by `loopback.test.ts`), but the app neither sends nor verifies it. Per-chunk GCM + monotonic `seq` + the manifest byte-count check cover integrity today.
-- §6E tier 3 (OPFS staging), Web Share Target, Screen Wake Lock, i18n (UI copy is inline in components), local history, a settings screen, the opt-in malware-hash lookup.
+- §6E tier 3 (OPFS staging), Web Share Target, i18n (UI copy is inline in components), local history, a settings screen, the opt-in malware-hash lookup.
 - **Web Workers** for crypto/IO — everything currently runs on the main thread.
 - QR **scanning** (`qr-scanner`), Zustand, and the shadcn/ui + Radix packages. The UI is shadcn-*style* (tokens in `index.css`, primitives in `src/components/ui.tsx`), not those packages.
 - Oxlint type-aware rules (`oxlint-tsgolint`, `"typeAware": true`).

@@ -31,6 +31,7 @@ import { useDocumentTitle } from './hooks/useDocumentTitle'
 import { useInstallPrompt } from './hooks/useInstallPrompt'
 import { useTeardownOnUnload } from './hooks/useTeardownOnUnload'
 import { useTransferSnapshot } from './hooks/useTransfer'
+import { useWakeLock } from './hooks/useWakeLock'
 import { cx } from './lib/cx'
 import {
   type FileInfo,
@@ -497,6 +498,8 @@ function Stage({
   children: ReactNode
 }) {
   const showHeader = !TERMINAL.includes(snap.phase)
+  // From showing the QR/code until the outcome: a sleeping phone drops the link.
+  useWakeLock(snap.phase !== 'idle' && !TERMINAL.includes(snap.phase))
   return (
     <GlassCard className="p-6 sm:p-8">
       <span data-testid="phase" className="sr-only">
