@@ -8,6 +8,7 @@ import { computeSharedSecret, generateKeyPair } from '../crypto/keypair'
 import type { Sas } from '../crypto/sas'
 import { deriveSession, type Session } from '../crypto/session'
 import { finishSpake2, startSpake2 } from '../crypto/spake2'
+import { SignalingError } from '../signaling/protocol'
 import { TransportLink, type TransportLinkEvents } from '../transport/link'
 import type { ChunkSink } from '../transport/receiver'
 import { decodeHandshake, encodeHandshake } from './handshake'
@@ -48,7 +49,7 @@ function signalingLoss(signaling: SignalingChannel): Promise<never> {
     signaling.onPeerLeft = () =>
       reject(new Error('the other device left before the connection was made'))
     signaling.onError = (code, message) =>
-      reject(new Error(`signaling ${code}: ${message}`))
+      reject(new SignalingError(code, message))
     signaling.onClose = () => reject(new Error('signaling: connection lost'))
   })
   lost.catch(() => {}) // may reject when no one is waiting; that's fine
@@ -88,6 +89,12 @@ export interface ConnectOptions {
   pakeCode?: string
   signaling: SignalingChannel
   connector: PeerConnector
+  /**
+   * Role A: the server has reserved the room. Only now is it safe to show the
+   * link/code — earlier, the room may turn out to be taken, or not exist yet
+   * when the other person opens it.
+   */
+  onRoomCreated?: () => void
   /** Where this peer's incoming file bytes are written. */
   sink: ChunkSink
   chunkSize?: number
@@ -150,6 +157,7 @@ async function handshake(options: ConnectOptions): Promise<Connection> {
     })
     signaling.onPeerJoined = () => deliverJoined()
     await signaling.create(roomId)
+    options.onRoomCreated?.()
     await Promise.race([peerJoined, lost])
   } else {
     await signaling.join(roomId)

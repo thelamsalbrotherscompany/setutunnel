@@ -35,6 +35,7 @@ export type {
   ErrorMessage,
   FileEntry,
   ManifestMessage,
+  ReceivedMessage,
   RejectMessage,
 } from './messages'
 export {

@@ -149,3 +149,36 @@ describe('TransportLink — full-duplex transfer', () => {
     expect(events).toEqual(['control', 'data'])
   })
 })
+
+describe('TransportLink.closed', () => {
+  it('resolves on the close event, or at once if already closed', async () => {
+    const { a: session } = await sessions()
+    const listeners = new Set<() => void>()
+    const channel = {
+      readyState: 'open' as DataChannelLike['readyState'],
+      bufferedAmount: 0,
+      bufferedAmountLowThreshold: 0,
+      send() {},
+      addEventListener(type: string, listener: () => void) {
+        if (type === 'close') listeners.add(listener)
+      },
+      removeEventListener() {},
+    }
+    const link = new TransportLink({
+      channel,
+      session,
+      transferId: new Uint8Array(1),
+      sink: new MemorySink(),
+    })
+    let closed = false
+    const waiting = link.closed().then(() => {
+      closed = true
+    })
+    await Promise.resolve()
+    expect(closed).toBe(false)
+    channel.readyState = 'closed'
+    for (const listener of listeners) listener()
+    await waiting
+    await link.closed()
+  })
+})

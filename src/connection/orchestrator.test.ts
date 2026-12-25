@@ -236,6 +236,35 @@ describe('connect() — full handshake over fakes with real crypto', () => {
     await expect(attempt).rejects.toThrow()
   })
 
+  it('announces the room only once the server has reserved it', async () => {
+    const { a: signaling } = makeSignalingPair()
+    const { a: connector } = makeConnectorPair()
+    let reserve: () => void = () => {}
+    signaling.create = () =>
+      new Promise((resolve) => {
+        reserve = resolve
+      })
+    let announced = false
+    const attempt = connect({
+      role: 'A',
+      roomId: 'room-1',
+      pairingSecret: S,
+      signaling,
+      connector,
+      sink: new MemorySink(),
+      onRoomCreated: () => {
+        announced = true
+      },
+    })
+    await Promise.resolve()
+    expect(announced).toBe(false)
+    reserve()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(announced).toBe(true)
+    signaling.onClose?.()
+    await expect(attempt).rejects.toThrow()
+  })
+
   describe('signaling lost mid-handshake', () => {
     function startSender(pakeCode?: string) {
       const { a: signaling } = makeSignalingPair()

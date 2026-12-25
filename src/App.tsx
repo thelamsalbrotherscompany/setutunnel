@@ -227,18 +227,34 @@ function SendFlow({ onReceiveByCode }: { onReceiveByCode: () => void }) {
         </div>
       )}
 
-      {snap.phase === 'complete' && (
-        <Outcome
-          tone="success"
-          icon={<CheckIcon className="h-8 w-8" />}
-          title="Sent!"
-          detail={
-            snap.kind === 'text'
-              ? 'Your text was delivered.'
-              : outcomeDetail(snap.files, 'arrived safely')
-          }
-        />
+      {snap.phase === 'confirming' && (
+        <div className="flex flex-col gap-5">
+          {snap.files.length > 0 && <FileList files={snap.files} />}
+          <Spinner label="All sent — waiting for the other device to save it…" />
+          <CancelButton />
+        </div>
       )}
+
+      {snap.phase === 'complete' &&
+        (snap.confirmed ? (
+          <Outcome
+            tone="success"
+            icon={<CheckIcon className="h-8 w-8" />}
+            title="Delivered!"
+            detail={
+              snap.kind === 'text'
+                ? 'The other device has your text.'
+                : outcomeDetail(snap.files, 'saved on the other device')
+            }
+          />
+        ) : (
+          <Outcome
+            tone="muted"
+            icon={<HelpIcon className="h-8 w-8" />}
+            title="Sent, but not confirmed"
+            detail="The other device disconnected before confirming it saved everything. Check with them before you delete anything."
+          />
+        ))}
       {snap.phase === 'declined' && (
         <Outcome
           tone="muted"
@@ -279,6 +295,11 @@ function senderTitle(phase: Phase, pairing: PairingMode): StageTitle {
       return {
         title: 'Streaming over your tunnel',
         sub: 'Encrypted, straight to the other device.',
+      }
+    case 'confirming':
+      return {
+        title: 'Almost done',
+        sub: 'Keep this open until the other device confirms.',
       }
     default:
       return { title: 'SetuTunnel', sub: '' }
@@ -453,6 +474,8 @@ function phaseTitle(role: 'sender' | 'receiver', phase: Phase): string | null {
       return role === 'sender' ? 'Waiting to accept' : 'Review files'
     case 'transferring':
       return role === 'sender' ? 'Sending…' : 'Receiving…'
+    case 'confirming':
+      return 'Waiting for confirmation'
     case 'complete':
       return role === 'sender' ? 'Sent' : 'Received'
     case 'declined':

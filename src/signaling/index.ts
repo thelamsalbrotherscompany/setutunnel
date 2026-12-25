@@ -15,6 +15,7 @@ export {
   MAX_ROOM_ID_LENGTH,
   parseClientMessage,
   type ServerMessage,
+  SignalingError,
   type SignalingErrorCode,
 } from './protocol'
 export {

@@ -1,4 +1,8 @@
-import type { ClientMessage, ServerMessage } from './protocol'
+import {
+  type ClientMessage,
+  type ServerMessage,
+  SignalingError,
+} from './protocol'
 
 /**
  * Browser signaling client (CLAUDE.md §3): a thin typed wrapper over the
@@ -121,9 +125,7 @@ export class SignalingClient implements SignalingHandlers {
         return
       case 'error':
         if (this.pending) {
-          this.pending.reject(
-            new Error(`signaling ${message.code}: ${message.message}`),
-          )
+          this.pending.reject(new SignalingError(message.code, message.message))
           this.pending = null
         } else {
           this.onError?.(message.code, message.message)

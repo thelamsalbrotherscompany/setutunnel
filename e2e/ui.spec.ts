@@ -71,6 +71,7 @@ test('send multiple files, received as one zip, through the UI', async ({
   await expect(sender.getByTestId('phase')).toHaveText('complete', {
     timeout: 30_000,
   })
+  await expect(sender.getByText('Delivered!')).toBeVisible()
 
   const download = await downloadPromise
   expect(download.suggestedFilename()).toBe('setutunnel.zip')
@@ -588,4 +589,103 @@ test('a wrong short code surfaces an error on both devices', async ({
 
   await senderCtx.close()
   await receiverCtx.close()
+})
+
+/** "Delivered!" means saved: a receiver that quits mid-save must not earn it. */
+test('the sender is told when saving was never confirmed', async ({
+  browser,
+}) => {
+  const senderCtx = await browser.newContext()
+  const receiverCtx = await browser.newContext()
+  const sender = await senderCtx.newPage()
+  const receiver = await receiverCtx.newPage()
+
+  // A disk that accepts every byte but never finishes flushing.
+  await receiver.addInitScript(() => {
+    localStorage.setItem('setu:streamThreshold', '0')
+    Object.assign(window, {
+      showSaveFilePicker: async () => ({
+        createWritable: async () => ({
+          write: async () => {},
+          close: () => new Promise(() => {}),
+        }),
+      }),
+    })
+  })
+
+  await sender.goto('/')
+  await sender.getByTestId('file-input').setInputFiles({
+    name: 'slow.bin',
+    mimeType: 'application/octet-stream',
+    buffer: makePayload(11, 64 * 1024),
+  })
+  await sender.getByTestId('send-files').click()
+  const link = await sender
+    .getByTestId('pairing-link')
+    .textContent({ timeout: 15_000 })
+  if (!link) throw new Error('no pairing link appeared')
+  await receiver.goto(link)
+  await receiver.getByTestId('accept').click({ timeout: 20_000 })
+
+  const phase = sender.getByTestId('phase')
+  await expect(phase).toHaveText('confirming', { timeout: 15_000 })
+  await receiver.goto('about:blank')
+  await expect(phase).toHaveText('complete', { timeout: 15_000 })
+  await expect(sender.getByText('Sent, but not confirmed')).toBeVisible()
+
+  await senderCtx.close()
+  await receiverCtx.close()
+})
+
+/** Two senders draw the same nameplate; the second quietly gets another. */
+test('a short-code clash gets a fresh code that still pairs', async ({
+  browser,
+}) => {
+  const ctxs = await Promise.all([1, 2, 3].map(() => browser.newContext()))
+  const [first, second, receiver] = await Promise.all(
+    ctxs.map((ctx) => ctx.newPage()),
+  )
+  if (!first || !second || !receiver) throw new Error('missing page')
+
+  const showCode = async (page: typeof first): Promise<string> => {
+    await page.goto('/')
+    await page.getByTestId('pairmode-code').click()
+    await page.getByTestId('file-input').setInputFiles({
+      name: 'clash.txt',
+      mimeType: 'text/plain',
+      buffer: Buffer.from('hello'),
+    })
+    await page.getByTestId('send-files').click()
+    const code = await page
+      .getByTestId('pairing-code')
+      .textContent({ timeout: 15_000 })
+    return code?.trim() ?? ''
+  }
+
+  const taken = Number((await showCode(first)).split('-')[0])
+  // Rig the second sender's first draw to land on the same nameplate (they run
+  // from 100); its later draws are truly random.
+  await second.addInitScript((draw) => {
+    const real = crypto.getRandomValues.bind(crypto)
+    crypto.getRandomValues = (array) => {
+      if (!(array instanceof Uint32Array)) return real(array)
+      crypto.getRandomValues = real
+      array[0] = draw
+      Object.assign(window, { clashed: true })
+      return array
+    }
+  }, taken - 100)
+  const code = await showCode(second)
+  expect(await second.evaluate(() => 'clashed' in window)).toBe(true)
+  expect(code).toMatch(/^[0-9]{3}-/)
+  expect(Number(code.split('-')[0])).not.toBe(taken)
+
+  await receiver.goto('/')
+  await receiver.getByTestId('go-receive').click()
+  await receiver.getByTestId('code-input').fill(code)
+  await receiver.getByTestId('code-submit').click()
+  await receiver.getByTestId('accept').click({ timeout: 20_000 })
+  await expect(second.getByText('Delivered!')).toBeVisible({ timeout: 20_000 })
+
+  await Promise.all(ctxs.map((ctx) => ctx.close()))
 })

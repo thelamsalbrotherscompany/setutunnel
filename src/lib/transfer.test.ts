@@ -2,11 +2,12 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ConnectOptions } from '../connection/orchestrator'
 import { buildManifest } from '../protocol/manifest'
 import type { ControlMessage } from '../protocol/messages'
+import { SignalingError } from '../signaling/protocol'
 
 /**
- * The receiver's consent gate (CLAUDE.md §4.7), driven as a hostile sender
- * would: the handshake is faked so the test can feed the controller arbitrary
- * decrypted frames, including ones an honest sender never emits.
+ * The controller with a faked handshake, so a test can play the other peer and
+ * feed it arbitrary decrypted frames — including ones an honest peer never sends
+ * (CLAUDE.md §4.7).
  */
 
 const mocks = vi.hoisted(() => ({
@@ -42,39 +43,53 @@ import { TransferController } from './transfer'
 
 const payload = new Uint8Array([1, 2, 3])
 
+/** A link whose channel the test can close, as the other peer hanging up. */
+function fakeLink() {
+  let hangUp: () => void = () => {}
+  const closed = new Promise<void>((resolve) => {
+    hangUp = resolve
+  })
+  const link = {
+    sendControl: mocks.sendControl,
+    sendFile: mocks.sendFile,
+    drained: mocks.drained,
+    closed: () => closed,
+    whenIdle: async () => {},
+  }
+  return { link, hangUp }
+}
+
 /** A sender whose peer has connected and is looking at the consent screen. */
 async function connectedSender() {
+  const { link, hangUp } = fakeLink()
   let options: ConnectOptions | undefined
   mocks.connect.mockImplementation(async (received: ConnectOptions) => {
     options = received
     return {
       sas: { number: '1234', emoji: [] },
-      link: {
-        sendControl: mocks.sendControl,
-        sendFile: mocks.sendFile,
-        drained: mocks.drained,
-      },
+      link,
       close: mocks.closeConnection,
     }
   })
   const controller = new TransferController('sender')
   await controller.startSend([new File([payload], 'a.bin')], 'code')
-  const accept = () =>
+  const reply = (type: 'accept' | 'received' | 'reject') =>
     options?.events?.onReceive?.({
       kind: 'control',
-      message: { type: 'accept', transferId: 'room' },
+      message: { type, transferId: 'room' },
     })
-  return { controller, accept }
+  return { controller, accept: () => reply('accept'), reply, hangUp }
 }
 
 /** A receiver that finished the handshake; `peer` plays the sender. */
 async function connectedReceiver() {
+  const { link } = fakeLink()
   let options: ConnectOptions | undefined
   mocks.connect.mockImplementation(async (received: ConnectOptions) => {
     options = received
     return {
       sas: { number: '1234', emoji: [] },
-      link: { sendControl: mocks.sendControl },
+      link,
       close: mocks.closeConnection,
     }
   })
@@ -119,6 +134,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   mocks.sendControl.mockResolvedValue(undefined)
   mocks.sendFile.mockResolvedValue(undefined)
+  mocks.drained.mockResolvedValue(undefined)
   mocks.canStream = false
 })
 
@@ -206,7 +222,7 @@ describe('decline', () => {
 })
 
 describe('sender completion', () => {
-  it('reports "complete" only once the buffered tail has left', async () => {
+  it('keeps "transferring" until the buffered tail has left', async () => {
     let drain: () => void = () => {}
     mocks.drained.mockReturnValue(
       new Promise<void>((resolve) => {
@@ -219,6 +235,121 @@ describe('sender completion', () => {
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(controller.state.phase).toBe('transferring')
     drain()
+    await vi.waitFor(() => expect(controller.state.phase).toBe('confirming'))
+  })
+
+  it('is confirmed, and hangs up, once the receiver says it saved', async () => {
+    const { controller, accept, reply } = await connectedSender()
+    accept()
+    await vi.waitFor(() => expect(controller.state.phase).toBe('confirming'))
+    expect(mocks.closeConnection).not.toHaveBeenCalled()
+    reply('received')
     await vi.waitFor(() => expect(controller.state.phase).toBe('complete'))
+    expect(controller.state.confirmed).toBe(true)
+    expect(mocks.closeConnection).toHaveBeenCalled()
+  })
+
+  it('does not claim delivery if the receiver hangs up without saying so', async () => {
+    const { controller, accept, hangUp } = await connectedSender()
+    accept()
+    await vi.waitFor(() => expect(controller.state.phase).toBe('confirming'))
+    hangUp()
+    await vi.waitFor(() => expect(controller.state.phase).toBe('complete'))
+    expect(controller.state.confirmed).toBe(false)
+  })
+})
+
+describe('receiver confirmation', () => {
+  const received = { type: 'received', transferId: 'room' }
+
+  it('confirms only after the file is flushed to disk', async () => {
+    mocks.canStream = true
+    let flush: () => void = () => {}
+    const sink = {
+      write: vi.fn().mockResolvedValue(undefined),
+      close: () =>
+        new Promise<void>((resolve) => {
+          flush = resolve
+        }),
+      abort: vi.fn().mockResolvedValue(undefined),
+    }
+    mocks.openStreamSink.mockResolvedValue(sink)
+    const { controller, peer } = await connectedReceiver()
+    peer.manifest()
+    controller.accept()
+    await vi.waitFor(() => expect(mocks.sendControl).toHaveBeenCalled())
+    await peer.data()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(mocks.sendControl).not.toHaveBeenCalledWith(received)
+    flush()
+    await vi.waitFor(() =>
+      expect(mocks.sendControl).toHaveBeenCalledWith(received),
+    )
+    expect(controller.state.phase).toBe('complete')
+  })
+
+  it('never confirms a file that arrived short', async () => {
+    const { controller, peer } = await connectedReceiver()
+    peer.manifest()
+    controller.accept()
+    await vi.waitFor(() => expect(mocks.sendControl).toHaveBeenCalled())
+    await peer.data(new Uint8Array(payload.length - 1))
+    expect(controller.state.phase).toBe('error')
+    expect(mocks.sendControl).not.toHaveBeenCalledWith(received)
+  })
+
+  it('refuses extra data after completion without undoing it', async () => {
+    const { controller, peer } = await connectedReceiver()
+    peer.manifest()
+    controller.accept()
+    await vi.waitFor(() => expect(mocks.sendControl).toHaveBeenCalled())
+    await peer.data()
+    await peer.data()
+    expect(controller.state.phase).toBe('complete')
+    expect(mocks.downloadBlob).toHaveBeenCalledOnce()
+    expect(mocks.closeConnection).toHaveBeenCalled()
+  })
+})
+
+describe('short-code clashes', () => {
+  const taken = new SignalingError('room-exists', 'room already exists')
+  const file = new File([payload], 'a.bin')
+
+  it('draws a new code when one is taken, showing only the reserved one', async () => {
+    const tried: (string | undefined)[] = []
+    mocks.connect.mockImplementation((options: ConnectOptions) => {
+      tried.push(options.pakeCode)
+      if (tried.length < 3) return Promise.reject(taken)
+      options.onRoomCreated?.()
+      return new Promise(() => {})
+    })
+    const controller = new TransferController('sender')
+    const shown = new Set<string>()
+    controller.subscribe(({ code }) => {
+      if (code) shown.add(code)
+    })
+    void controller.startSend([file], 'code')
+    await vi.waitFor(() => expect(controller.state.phase).toBe('waiting'))
+    expect(tried).toHaveLength(3)
+    expect([...shown]).toEqual([controller.state.code])
+    expect(controller.state.code).toContain(tried[2])
+  })
+
+  it('gives up with advice when every code is taken', async () => {
+    mocks.connect.mockRejectedValue(taken)
+    const controller = new TransferController('sender')
+    await controller.startSend([file], 'code')
+    expect(controller.state.phase).toBe('error')
+    expect(controller.state.error).toMatch(/busy/)
+    expect(controller.state.code).toBeNull()
+    expect(mocks.connect).toHaveBeenCalledTimes(10)
+  })
+
+  it('does not retry other failures', async () => {
+    mocks.connect.mockRejectedValue(new Error('offline'))
+    const controller = new TransferController('sender')
+    await controller.startSend([file], 'code')
+    expect(controller.state.error).toBe('offline')
+    expect(mocks.connect).toHaveBeenCalledOnce()
   })
 })

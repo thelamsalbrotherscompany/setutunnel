@@ -37,6 +37,16 @@ export interface RejectMessage {
   reason?: string
 }
 
+/**
+ * The receiver has saved everything: sent once the last file is flushed to disk
+ * (or handed to the browser's downloader), never merely on arrival. Peers that
+ * predate it just hang up when done, so its absence means "unknown", not "failed".
+ */
+export interface ReceivedMessage {
+  type: 'received'
+  transferId: string
+}
+
 /** Cumulative ACK: highest contiguous chunk index the receiver has committed.
  * Drives the sender's resume window (§6C, §6D). */
 export interface AckMessage {
@@ -65,6 +75,7 @@ export type ControlMessage =
   | ManifestMessage
   | AcceptMessage
   | RejectMessage
+  | ReceivedMessage
   | AckMessage
   | EofMessage
   | ErrorMessage

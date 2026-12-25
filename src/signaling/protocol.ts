@@ -22,6 +22,16 @@ export type ClientMessage =
 export type SignalingErrorCode =
   'room-exists' | 'room-not-found' | 'room-full' | 'not-in-room' | 'bad-message'
 
+/** A signaling error with its code kept, so callers can react to a specific one. */
+export class SignalingError extends Error {
+  readonly code: string
+  constructor(code: string, message: string) {
+    super(`signaling ${code}: ${message}`)
+    this.name = 'SignalingError'
+    this.code = code
+  }
+}
+
 export type ServerMessage =
   | { type: 'created'; roomId: string } // to the creator (peer A)
   | { type: 'joined'; roomId: string } // to the joiner (peer B)

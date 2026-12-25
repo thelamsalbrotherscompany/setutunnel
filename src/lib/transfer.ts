@@ -16,6 +16,7 @@ import {
 } from '../protocol/pairing'
 import { generateShortCode, parseShortCode } from '../protocol/shortcode'
 import { SignalingClient } from '../signaling/client'
+import { SignalingError } from '../signaling/protocol'
 import { TransportLink } from '../transport/link'
 import type { ChunkSink, ReceiverEvent } from '../transport/receiver'
 import { createWebRtcConnector } from '../transport/webrtc'
@@ -49,6 +50,7 @@ export type Phase =
   | 'connecting' // receiver: joining + handshaking
   | 'consent' // sender: awaiting accept · receiver: reviewing the files
   | 'transferring'
+  | 'confirming' // sender: all sent, waiting for the receiver to save it
   | 'complete'
   | 'declined'
   | 'error'
@@ -81,6 +83,8 @@ export interface TransferSnapshot {
   speed: number
   /** The shared text (sender: what was sent; receiver: what arrived). */
   text: string | null
+  /** Sender, once complete: did the receiver report that it saved everything? */
+  confirmed: boolean
   error: string | null
 }
 
@@ -93,10 +97,16 @@ export function tryParsePairing(): Pairing | null {
 }
 
 /**
- * How long a declining receiver keeps the connection up so its `reject` frame
- * can leave the DataChannel's buffer: `close()` discards whatever is in flight.
+ * How long a finished receiver keeps the connection up so its last message can
+ * reach the sender: `close()` discards whatever is in flight.
  */
-const DECLINE_FLUSH_MS = 1000
+const LAST_MESSAGE_FLUSH_MS = 1000
+
+/**
+ * Fresh codes to try when the server says a nameplate is taken. There are only
+ * 900; even with half of them in use, ten misses in a row is about 1 in 1000.
+ */
+const MAX_CODE_ATTEMPTS = 10
 
 type Listener = (snapshot: TransferSnapshot) => void
 
@@ -125,6 +135,8 @@ export class TransferController {
   private outgoing: File[] = []
   private completedBytes = 0
   private sending = false
+  /** Settles the wait in `confirming`: true ⇒ the receiver saved everything. */
+  private settleDelivery: (confirmed: boolean) => void = () => {}
 
   // Receiver
   private currentParts: Uint8Array[] = []
@@ -167,6 +179,7 @@ export class TransferController {
       total: 0,
       speed: 0,
       text: null,
+      confirmed: false,
       error: null,
     }
   }
@@ -192,7 +205,12 @@ export class TransferController {
   }
 
   private fail(error: unknown): void {
-    if (this.snapshot.phase === 'error') return // keep the root cause
+    const { phase } = this.snapshot
+    if (phase === 'error') return // keep the root cause
+    if (phase === 'complete' || phase === 'declined') {
+      this.teardown() // already settled; a late fault can't undo the outcome
+      return
+    }
     this.patch({
       phase: 'error',
       error: error instanceof Error ? error.message : String(error),
@@ -235,6 +253,10 @@ export class TransferController {
     const phase = this.snapshot.phase
     if (phase === 'complete' || phase === 'declined' || phase === 'error')
       return
+    if (phase === 'confirming') {
+      this.settleDelivery(false) // everything was sent; we just can't tell
+      return
+    }
     this.fail(new Error('the other device disconnected'))
   }
 
@@ -273,51 +295,13 @@ export class TransferController {
     })
 
     try {
-      // Pick the rendezvous + how the receiver will authenticate: a link with S
-      // in the URL fragment, or a spoken short code driving SPAKE2 (§4.3).
-      let roomId: string
-      let auth: { pairingSecret?: Uint8Array; pakeCode?: string }
-      let display: Partial<TransferSnapshot>
-      if (pairingMode === 'code') {
-        const code = generateShortCode()
-        const parsed = parseShortCode(code)
-        roomId = parsed.roomId
-        auth = { pakeCode: parsed.password }
-        display = { code }
-      } else {
-        const pairing = generatePairing()
-        roomId = pairing.roomId
-        this.secret = pairing.secret
-        // Hand connect() its own copy: teardown zeroizes `this.secret` (§4.6),
-        // and connect still reads S after an await, so they must not alias.
-        auth = { pairingSecret: pairing.secret.slice() }
-        display = { link: buildPairingUrl(window.location.origin, pairing) }
-      }
-      this.transferId = roomId
-
-      this.client = new SignalingClient(SIGNALING_URL)
+      const client = new SignalingClient(SIGNALING_URL)
+      this.client = client
       const [, iceServers] = await Promise.all([
-        this.client.connect(),
+        client.connect(),
         loadIceServers(), // fetches an ephemeral TURN cred if configured (§5)
       ])
-      this.patch({ phase: 'waiting', ...display })
-
-      const connection = await connect({
-        role: 'A',
-        roomId,
-        ...auth,
-        signaling: this.client,
-        connector: createWebRtcConnector('A', {
-          iceServers,
-          onDisconnect: () => this.handleDisconnect(),
-        }),
-        sink: noopSink(),
-        events: {
-          onReceive: (event) => this.onSenderControl(event),
-          onSendProgress: (bytes) => this.progress(this.completedBytes + bytes),
-        },
-        onReceiveError: (error) => this.fail(error),
-      })
+      const connection = await this.openRoom(pairingMode, client, iceServers)
       this.connection = connection
       this.link = connection.link
       this.client.close() // signaling done; P2P is up (§3)
@@ -326,11 +310,83 @@ export class TransferController {
       // Offer the payload; wait for consent before streaming.
       this.patch({ sas: connection.sas, phase: 'consent' })
       await connection.link.sendControl({
-        ...buildManifest(roomId, entries),
+        ...buildManifest(this.transferId, entries),
         kind,
       })
     } catch (error) {
       this.fail(error)
+    }
+  }
+
+  /**
+   * Reserve a room, show its link/code, and connect to whoever joins. Two people
+   * can draw the same nameplate; the server then refuses the second, who simply
+   * gets a fresh code — not shown until reserved, so it never changes on screen.
+   */
+  private async openRoom(
+    pairingMode: PairingMode,
+    client: SignalingClient,
+    iceServers: RTCIceServer[],
+  ): Promise<Connection> {
+    for (let attempt = 1; ; attempt++) {
+      const { roomId, auth, display } = this.newRendezvous(pairingMode)
+      this.transferId = roomId
+      try {
+        return await connect({
+          role: 'A',
+          roomId,
+          ...auth,
+          signaling: client,
+          connector: createWebRtcConnector('A', {
+            iceServers,
+            onDisconnect: () => this.handleDisconnect(),
+          }),
+          onRoomCreated: () => this.patch({ phase: 'waiting', ...display }),
+          sink: noopSink(),
+          events: {
+            onReceive: (event) => this.onSenderControl(event),
+            onSendProgress: (bytes) =>
+              this.progress(this.completedBytes + bytes),
+          },
+          onReceiveError: (error) => this.fail(error),
+        })
+      } catch (error) {
+        const taken =
+          pairingMode === 'code' &&
+          error instanceof SignalingError &&
+          error.code === 'room-exists'
+        if (!taken) throw error
+        if (attempt === MAX_CODE_ATTEMPTS) {
+          throw new Error(
+            'Short codes are all busy right now. Try again, or share a link instead.',
+          )
+        }
+      }
+    }
+  }
+
+  /**
+   * Pick a rendezvous and how the receiver will authenticate: a link with S in
+   * the URL fragment, or a spoken short code driving SPAKE2 (§4.3).
+   */
+  private newRendezvous(pairingMode: PairingMode): {
+    roomId: string
+    auth: { pairingSecret?: Uint8Array; pakeCode?: string }
+    display: Partial<TransferSnapshot>
+  } {
+    if (pairingMode === 'code') {
+      const code = generateShortCode()
+      const { roomId, password } = parseShortCode(code)
+      return { roomId, auth: { pakeCode: password }, display: { code } }
+    }
+    const pairing = generatePairing()
+    this.secret = pairing.secret
+    return {
+      roomId: pairing.roomId,
+      // Hand connect() its own copy: teardown zeroizes `this.secret` (§4.6),
+      // and connect still reads S after an await, so they must not alias.
+      auth: { pairingSecret: pairing.secret.slice() },
+      display: { link: buildPairingUrl(window.location.origin, pairing) },
     }
   }
 
@@ -340,6 +396,7 @@ export class TransferController {
       this.sending = true // ignore a duplicate accept (would interleave sends)
       this.patch({ phase: 'transferring' })
       this.startedAt = performance.now()
+      const delivery = this.awaitDelivery(this.link)
       try {
         for (let i = 0; i < this.outgoing.length; i++) {
           this.patch({ currentIndex: i })
@@ -351,21 +408,39 @@ export class TransferController {
         // have left, or closing this tab on it would cut the file short.
         await this.link.drained()
         if (this.snapshot.phase !== 'transferring') return
+        this.patch({ phase: 'confirming', bytes: this.snapshot.total })
+        const confirmed = await delivery
+        if (this.state.phase !== 'confirming') return // failed meanwhile
         this.patch({
           phase: 'complete',
-          bytes: this.snapshot.total,
+          confirmed,
           currentIndex: this.outgoing.length,
         })
-        // Do NOT close the connection here: the last frames have left our buffer
-        // but may still be in flight, and closing now would drop them.
-        // It closes on navigation.
+        // Safe to close only now: until the receiver confirms (or is gone), the
+        // last frames may still be in flight and closing would drop them.
+        this.teardown()
       } catch (error) {
         this.fail(error)
       }
-    } else if (event.message.type === 'reject') {
+    } else if (event.message.type === 'received') {
+      this.settleDelivery(true)
+    } else if (event.message.type === 'reject' && !this.sending) {
       this.patch({ phase: 'declined' })
       this.teardown()
     }
+  }
+
+  /** True once the receiver reports it saved everything; false if it hangs up. */
+  private awaitDelivery(link: TransportLink): Promise<boolean> {
+    return new Promise((resolve) => {
+      this.settleDelivery = resolve
+      // A `received` that beat the close may still be decrypting, so let the
+      // queued frames finish before concluding that none came.
+      void link
+        .closed()
+        .then(() => link.whenIdle())
+        .then(() => resolve(false))
+    })
   }
 
   // ---- Receiver ----
@@ -500,8 +575,7 @@ export class TransferController {
       this.patch({ currentIndex: this.receiveIndex })
       if (this.receiveIndex >= this.snapshot.files.length) {
         this.deliver()
-        this.patch({ phase: 'complete', bytes: this.snapshot.total })
-        this.teardown()
+        this.finishReceive()
       }
     }
   }
@@ -565,12 +639,7 @@ export class TransferController {
     }
     this.fileSink = null
     this.streamMode = 'none'
-    this.patch({
-      phase: 'complete',
-      bytes: this.snapshot.total,
-      currentIndex: this.snapshot.files.length,
-    })
-    this.teardown()
+    this.finishReceive()
   }
 
   /**
@@ -606,8 +675,18 @@ export class TransferController {
     }
     this.zipWriter = null
     this.streamMode = 'none'
-    this.patch({ phase: 'complete', bytes: this.snapshot.total })
-    this.teardown()
+    this.finishReceive()
+  }
+
+  /** Everything is saved: say so here, tell the sender, then hang up. */
+  private finishReceive(): void {
+    this.receiving = false // nothing more is due; refuse any further data
+    this.patch({
+      phase: 'complete',
+      bytes: this.snapshot.total,
+      currentIndex: this.snapshot.files.length,
+    })
+    void this.sendLastThenClose('received')
   }
 
   /**
@@ -693,17 +772,19 @@ export class TransferController {
   decline(): void {
     if (this.snapshot.phase !== 'consent' || this.accepted) return
     this.patch({ phase: 'declined' })
-    void this.rejectThenClose()
+    void this.sendLastThenClose('reject')
   }
 
-  /** Let the `reject` reach the sender before the connection goes away. */
-  private async rejectThenClose(): Promise<void> {
+  /** Let our last message reach the sender before the connection goes away. */
+  private async sendLastThenClose(type: 'received' | 'reject'): Promise<void> {
+    const link = this.link
+    if (!link) return
     try {
-      await this.link?.sendControl({
-        type: 'reject',
-        transferId: this.transferId,
-      })
-      await new Promise((resolve) => setTimeout(resolve, DECLINE_FLUSH_MS))
+      await link.sendControl({ type, transferId: this.transferId })
+      await Promise.race([
+        link.closed(), // the sender hangs up as soon as it has the message
+        new Promise((resolve) => setTimeout(resolve, LAST_MESSAGE_FLUSH_MS)),
+      ])
     } catch {
       // The sender is already gone — nobody left to tell.
     } finally {

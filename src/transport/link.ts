@@ -81,6 +81,14 @@ export class TransportLink {
     return waitForDrain(this.channel)
   }
 
+  /** Resolves when the channel closes, whichever side closed it. */
+  closed(): Promise<void> {
+    return new Promise((resolve) => {
+      this.channel.addEventListener('close', resolve)
+      if (this.channel.readyState === 'closed') resolve()
+    })
+  }
+
   /**
    * Feed one raw frame received from the peer (wire this to the DataChannel's
    * `message` event). Decrypts, validates monotonic order, reassembles into the
