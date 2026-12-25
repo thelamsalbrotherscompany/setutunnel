@@ -5,4 +5,4 @@ const envUrl = import.meta.env.VITE_SIGNALING_URL as string | undefined
 const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws'
 
 export const SIGNALING_URL =
-  envUrl ?? `${scheme}://${window.location.hostname || 'localhost'}:8787`
+  envUrl || `${scheme}://${window.location.hostname || 'localhost'}:8787`
