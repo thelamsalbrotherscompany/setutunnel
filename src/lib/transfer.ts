@@ -143,7 +143,7 @@ export class TransferController {
   private streamMode: 'none' | 'file' | 'zip' = 'none'
   private fileSink: WritableFileSink | null = null
   private zipWriter: ZipStreamWriter | null = null
-  private streamedBytes = 0 // bytes of the *current* file streamed so far
+  private fileBytes = 0 // bytes of the *current* file received so far
 
   // The pairing secret S — retained only so teardown can zeroize it (§4.6).
   private secret: Uint8Array | null = null
@@ -347,13 +347,17 @@ export class TransferController {
           await this.link.sendFile(new FileSource(file))
           this.completedBytes += file.size
         }
+        // sendFile resolves once frames are *buffered*. Hold "Sent!" until they
+        // have left, or closing this tab on it would cut the file short.
+        await this.link.drained()
+        if (this.snapshot.phase !== 'transferring') return
         this.patch({
           phase: 'complete',
           bytes: this.snapshot.total,
           currentIndex: this.outgoing.length,
         })
-        // Do NOT close the connection here: sendFile resolves once frames are
-        // buffered, not delivered. Closing now would drop the in-flight tail.
+        // Do NOT close the connection here: the last frames have left our buffer
+        // but may still be in flight, and closing now would drop them.
         // It closes on navigation.
       } catch (error) {
         this.fail(error)
@@ -478,16 +482,8 @@ export class TransferController {
         return
       }
       const file = this.snapshot.files[this.receiveIndex]
-      const received = this.currentParts.reduce((n, part) => n + part.length, 0)
-      const expected = this.expectedSizes[this.receiveIndex]
-      if (received !== expected) {
-        this.fail(
-          new Error(
-            `${file?.name ?? 'file'}: got ${received} bytes, manifest said ${expected}`,
-          ),
-        )
-        return
-      }
+      if (!this.byteCountOk()) return
+      this.fileBytes = 0
       const bytes = concatBytes(...this.currentParts)
       this.currentParts = []
       if (this.snapshot.kind === 'text') {
@@ -524,26 +520,31 @@ export class TransferController {
   /** Route one decrypted chunk: straight to disk when streaming, else buffer. */
   private async consumeChunk(chunk: Uint8Array): Promise<void> {
     this.assertConsent()
+    // Check as bytes arrive, not just at the end: a hostile sender may never
+    // send an end, and would otherwise fill our RAM or disk.
+    this.fileBytes += chunk.length
+    if (this.fileBytes > (this.expectedSizes[this.receiveIndex] ?? 0)) {
+      const name = this.snapshot.files[this.receiveIndex]?.name ?? 'file'
+      throw new Error(`${name}: received more data than announced`)
+    }
     if (this.streamMode === 'file' && this.fileSink) {
-      this.streamedBytes += chunk.length
       return this.fileSink.write(chunk)
     }
     if (this.streamMode === 'zip' && this.zipWriter) {
-      this.streamedBytes += chunk.length
       return this.zipWriter.write(chunk)
     }
     this.currentParts.push(chunk.slice())
   }
 
-  /** Fail closed if the current file's streamed byte count ≠ the manifest. */
-  private streamedCountOk(): boolean {
+  /** Fail closed if the current file's byte count ≠ the manifest. */
+  private byteCountOk(): boolean {
     const idx = this.receiveIndex
     const expected = this.expectedSizes[idx] ?? 0
-    if (this.streamedBytes === expected) return true
+    if (this.fileBytes === expected) return true
     const name = this.snapshot.files[idx]?.name ?? 'file'
     this.fail(
       new Error(
-        `${name}: got ${this.streamedBytes} bytes, manifest said ${expected}`,
+        `${name}: got ${this.fileBytes} bytes, manifest said ${expected}`,
       ),
     )
     return false
@@ -555,7 +556,7 @@ export class TransferController {
    * stream. Only reached in 'file' stream mode (FSA tier).
    */
   private async finishStreamedFile(): Promise<void> {
-    if (!this.streamedCountOk()) return
+    if (!this.byteCountOk()) return
     try {
       await this.fileSink?.close()
     } catch (error) {
@@ -580,7 +581,7 @@ export class TransferController {
    * frames and delivers this `isFinal` event before the next frame's data.
    */
   private async advanceStreamedZip(): Promise<void> {
-    if (!this.streamedCountOk()) return
+    if (!this.byteCountOk()) return
     try {
       this.zipWriter?.endFile()
     } catch (error) {
@@ -593,7 +594,7 @@ export class TransferController {
     if (this.receiveIndex < this.snapshot.files.length) {
       const next = this.snapshot.files[this.receiveIndex]
       if (next) this.zipWriter?.startFile(next.name)
-      this.streamedBytes = 0
+      this.fileBytes = 0
       return
     }
 
@@ -663,30 +664,26 @@ export class TransferController {
       streamToDiskAvailable() &&
       this.snapshot.total >= streamThreshold()
 
-    if (canStream && files.length === 1) {
-      // Single large file → stream directly to disk (FSA or SW download).
-      const sink = await openStreamSink(
-        baseName(first.name),
-        first.type,
-        first.size,
-      )
-      if (sink) {
+    if (canStream) {
+      // One large file streams as itself; several (or a folder) stream as one
+      // .zip, whose size isn't known up front, so no content-length.
+      const single = files.length === 1
+      const sink = single
+        ? await openStreamSink(baseName(first.name), first.type, first.size)
+        : await openStreamSink('setutunnel.zip', 'application/zip', null)
+      // The peer may have dropped while the save picker was open. Teardown has
+      // already run and never saw this sink, so discard it here.
+      if (this.disposed || this.snapshot.phase !== 'consent') {
+        void sink?.abort()
+        return
+      }
+      if (sink && single) {
         this.fileSink = sink
         this.streamMode = 'file'
-      }
-    } else if (canStream && files.length > 1) {
-      // Multi-file / folder → stream one .zip to disk as files arrive. Zip size
-      // isn't known ahead of time, so no content-length (chunked download).
-      const sink = await openStreamSink(
-        'setutunnel.zip',
-        'application/zip',
-        null,
-      )
-      if (sink) {
+      } else if (sink) {
         this.zipWriter = new ZipStreamWriter(sink)
         this.zipWriter.startFile(first.name)
         this.streamMode = 'zip'
-        this.streamedBytes = 0
       }
     }
     this.receiving = true

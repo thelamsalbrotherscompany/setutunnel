@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { sendWithBackpressure } from './backpressure'
+import { sendWithBackpressure, waitForDrain } from './backpressure'
 import type { DataChannelEvent, DataChannelLike } from './channel'
 
 class FakeChannel implements DataChannelLike {
@@ -83,5 +83,40 @@ describe('sendWithBackpressure', () => {
     ch.closeNow() // 'close' fires while parked ⇒ the wait must reject
     expect(await settled).toBe('rejected')
     expect(ch.sent).toHaveLength(0)
+  })
+})
+
+describe('waitForDrain', () => {
+  it('resolves at once when nothing is buffered', async () => {
+    await waitForDrain(new FakeChannel())
+  })
+
+  it('waits until every buffered byte has left', async () => {
+    const ch = new FakeChannel()
+    ch.bufferedAmount = 100
+    let drained = false
+    const p = waitForDrain(ch).then(() => {
+      drained = true
+    })
+    ch.drain(60)
+    await flush()
+    expect(drained).toBe(false)
+    ch.drain(40)
+    await p
+    expect(drained).toBe(true)
+  })
+
+  it('rejects if the channel closes with bytes still buffered', async () => {
+    const ch = new FakeChannel()
+    ch.bufferedAmount = 100
+    const p = waitForDrain(ch)
+    ch.closeNow()
+    await expect(p).rejects.toThrow(/closed/)
+  })
+
+  it('accepts a close that arrives after the last byte left', async () => {
+    const ch = new FakeChannel()
+    ch.readyState = 'closed' // the receiver hangs up once it has everything
+    await waitForDrain(ch)
   })
 })

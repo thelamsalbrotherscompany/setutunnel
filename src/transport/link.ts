@@ -1,5 +1,6 @@
 import type { Session } from '../crypto/session'
 import type { ControlMessage } from '../protocol/messages'
+import { waitForDrain } from './backpressure'
 import type { DataChannelLike } from './channel'
 import { type ChunkSink, Receiver, type ReceiverEvent } from './receiver'
 import { type ChunkSource, Sender } from './sender'
@@ -40,6 +41,7 @@ export interface TransportLinkOptions {
 }
 
 export class TransportLink {
+  private readonly channel: DataChannelLike
   private readonly sender: Sender
   private readonly receiver: Receiver
   private readonly events: TransportLinkEvents
@@ -47,6 +49,7 @@ export class TransportLink {
 
   constructor(options: TransportLinkOptions) {
     this.events = options.events ?? {}
+    this.channel = options.channel
     this.sender = new Sender({
       channel: options.channel,
       sendKey: options.session.sendKey,
@@ -71,6 +74,11 @@ export class TransportLink {
   /** Stream a file on this peer's send direction. Await sequentially. */
   sendFile(source: ChunkSource): Promise<void> {
     return this.sender.sendFile(source)
+  }
+
+  /** Resolves once every byte sent so far has left this device's buffer. */
+  drained(): Promise<void> {
+    return waitForDrain(this.channel)
   }
 
   /**

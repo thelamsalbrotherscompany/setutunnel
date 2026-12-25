@@ -57,6 +57,35 @@ const DANGEROUS_EXTENSIONS: ReadonlySet<string> = new Set([
   'adp',
   'chm',
   'ins',
+  // Disk images: contents skip the OS's "downloaded from the internet" checks.
+  'iso',
+  'img',
+  'vhd',
+  'vhdx',
+  // Installers, shortcuts and scripts for the major desktops.
+  'appx',
+  'msixbundle',
+  'msc',
+  'url',
+  'jnlp',
+  'command',
+  'desktop',
+  'appimage',
+  'run',
+  'py',
+  // Office files that can carry macros or native add-ins.
+  'docm',
+  'dotm',
+  'xlsm',
+  'xltm',
+  'xlam',
+  'xll',
+  'pptm',
+  // Open in the browser and can run script or imitate a login page.
+  'html',
+  'htm',
+  'xhtml',
+  'svg',
 ])
 
 // Common benign extensions used to spot a disguising double extension.
@@ -107,6 +136,24 @@ function isControlCode(code: number): boolean {
   return code < 0x20 || (code >= 0x7f && code <= 0x9f)
 }
 
+/**
+ * Invisible characters used to disguise a name: bidi controls (U+202E makes
+ * `…fdp.exe` display as `…exe.pdf`) and zero-width padding (which would hide an
+ * extension from `assessFile`). ZWJ/ZWNJ stay — Indic scripts and emoji need them.
+ */
+function isSpoofingCode(code: number): boolean {
+  return (
+    code === 0x061c ||
+    code === 0x200b ||
+    code === 0x200e ||
+    code === 0x200f ||
+    (code >= 0x202a && code <= 0x202e) ||
+    code === 0x2060 ||
+    (code >= 0x2066 && code <= 0x2069) ||
+    code === 0xfeff
+  )
+}
+
 function truncateName(name: string, max: number): string {
   if (name.length <= max) return name
   const dot = name.lastIndexOf('.')
@@ -119,7 +166,7 @@ function truncateName(name: string, max: number): string {
 /**
  * Sanitize an untrusted filename or relative path (§4.7): normalize separators,
  * drop `.`/`..` and empty segments (defeats `../` traversal and folder-mode
- * zip-slip), strip control and filesystem-illegal characters, neutralize
+ * zip-slip), strip control, spoofing and filesystem-illegal characters, neutralize
  * Windows reserved names, and cap length. Never returns an absolute path.
  */
 export function sanitizePath(rawPath: string): string {
@@ -134,7 +181,7 @@ export function sanitizePath(rawPath: string): string {
     let cleaned = ''
     for (const ch of seg) {
       const code = ch.codePointAt(0) ?? 0
-      if (isControlCode(code)) continue
+      if (isControlCode(code) || isSpoofingCode(code)) continue
       cleaned += VISIBLE_ILLEGAL.includes(ch) ? '_' : ch
     }
     cleaned = cleaned.replace(/[. ]+$/, '') // Windows: no trailing dot/space

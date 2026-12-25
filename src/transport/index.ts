@@ -6,7 +6,11 @@
  * interface, so it unit-tests without a real WebRTC connection.
  */
 
-export { DEFAULT_HIGH_WATER, sendWithBackpressure } from './backpressure'
+export {
+  DEFAULT_HIGH_WATER,
+  sendWithBackpressure,
+  waitForDrain,
+} from './backpressure'
 export type { DataChannelLike } from './channel'
 export {
   buildAadContext,

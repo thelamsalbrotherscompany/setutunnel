@@ -139,3 +139,33 @@ describe('validateManifest / buildManifest', () => {
     expect(new Set(paths).size).toBe(2)
   })
 })
+
+describe('filename spoofing (§4.7)', () => {
+  const RLO = String.fromCodePoint(0x202e)
+  const ZWSP = String.fromCodePoint(0x200b)
+
+  it('strips bidi overrides that disguise the real extension', () => {
+    // Renders as "invoiceexe.pdf" with the override in place.
+    expect(sanitizePath(`invoice${RLO}fdp.exe`)).toBe('invoicefdp.exe')
+  })
+
+  it('strips invisible characters that would hide a risky extension', () => {
+    const path = sanitizePath(`setup.exe${ZWSP}`)
+    expect(path).toBe('setup.exe')
+    expect(assessFile({ path, size: 1, type: '' }).dangerous).toBe(true)
+  })
+
+  it('keeps joiners that real scripts and emoji need', () => {
+    const zwj = String.fromCodePoint(0x200d)
+    const name = `क्${zwj}ष.txt`
+    expect(sanitizePath(name)).toBe(name)
+  })
+
+  it.each(['iso', 'docm', 'msc', 'url', 'svg', 'html', 'command', 'xll'])(
+    'flags .%s for a second confirmation',
+    (ext) => {
+      const entry = { path: `file.${ext}`, size: 1, type: '' }
+      expect(assessFile(entry).dangerous).toBe(true)
+    },
+  )
+})
