@@ -39,20 +39,12 @@ export interface RejectMessage {
 
 /**
  * The receiver has saved everything: sent once the last file is flushed to disk
- * (or handed to the browser's downloader), never merely on arrival. Peers that
- * predate it just hang up when done, so its absence means "unknown", not "failed".
+ * (or handed to the browser's downloader), never merely on arrival. It can be
+ * lost if the connection drops, so its absence means "unknown", not "failed".
  */
 export interface ReceivedMessage {
   type: 'received'
   transferId: string
-}
-
-/** Cumulative ACK: highest contiguous chunk index the receiver has committed.
- * Drives the sender's resume window (§6C, §6D). */
-export interface AckMessage {
-  type: 'ack'
-  transferId: string
-  ackIndex: number
 }
 
 /** End of file: authenticated whole-file hash + chunk count to validate
@@ -65,19 +57,5 @@ export interface EofMessage {
   sha256Hex: string
 }
 
-export interface ErrorMessage {
-  type: 'error'
-  code: string
-  message: string
-}
-
 export type ControlMessage =
-  | ManifestMessage
-  | AcceptMessage
-  | RejectMessage
-  | ReceivedMessage
-  | AckMessage
-  | EofMessage
-  | ErrorMessage
-
-export type ControlMessageType = ControlMessage['type']
+  ManifestMessage | AcceptMessage | RejectMessage | ReceivedMessage | EofMessage

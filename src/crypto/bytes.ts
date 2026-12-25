@@ -95,17 +95,6 @@ export function asBufferSource(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
     : new Uint8Array(bytes)
 }
 
-/**
- * Constant-time equality for two byte arrays. Use for anything an attacker
- * might probe by timing (auth tags, SAS material) rather than `===` on hex.
- */
-export function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false
-  let diff = 0
-  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i]
-  return diff === 0
-}
-
 /** Best-effort zeroization of sensitive buffers on teardown (§4.6). */
 export function zeroize(...buffers: Uint8Array[]): void {
   for (const b of buffers) b.fill(0)

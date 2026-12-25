@@ -68,7 +68,7 @@ Handshake   src/connection/ — connect(): [SPAKE2 round, code mode] → encrypt
             (SDP + X25519 pubkey) → deriveSession → TransportLink
 Data plane  src/transport/ — frame (AES-GCM framing) · sender · receiver · link (full-duplex)
             · backpressure · webrtc (the real RTCPeerConnection/RTCDataChannel binding)
-Protocol    src/protocol/ — wire messages · manifest validation + §4.7 safety · pairing · shortcode · reducer
+Protocol    src/protocol/ — wire messages · manifest validation + §4.7 safety · pairing · shortcode
 Crypto      src/crypto/ — Module A: X25519, HKDF schedule, AEAD, SAS, SPAKE2, envelope, hash
 Signaling   src/signaling/ — protocol (parseClientMessage) · rooms (RoomManager) · turn · client (browser)
 ```
@@ -89,7 +89,7 @@ Signaling   src/signaling/ — protocol (parseClientMessage) · rooms (RoomManag
 - **Drop vs. goodbye:** 'disconnected'/'failed' is a network drop ⇒ reconnect; the DataChannel *closing* means the peer hung up ⇒ fail at once. Browsers report a hang-up with `connectionState` still 'connected', so don't infer it from that.
 - **Never read `iceGatheringState` to see if an offer/answer is ready** — after an ICE restart it still says 'complete' from last time and the SDP has no candidates. Use `nextIceGathering`.
 - **Relay abuse limits** live in `src/signaling/limits.ts`, shared by both runtimes and keyed by client address in memory only. Loopback/private addresses are exempt (a proxy or local dev can't be told apart), so the Bun relay **behind a proxy needs `TRUST_PROXY=1`** or only the global caps apply. Anything that opens more sockets per user must still fit the budgets — reconnecting has a test for it.
-- **"Delivered!" means saved, not sent.** After `link.drained()` the sender sits in `confirming` until the receiver's `received` message, which goes out only once the sink is closed (`finishReceive`). If the channel closes first, the sender ends `complete` with `confirmed: false` ("Sent, but not confirmed") — never an error, because receivers that predate the message just hang up.
+- **"Delivered!" means saved, not sent.** After `link.drained()` the sender sits in `confirming` until the receiver's `received` message, which goes out only once the sink is closed (`finishReceive`). If the channel closes first, the sender ends `complete` with `confirmed: false` ("Sent, but not confirmed") — never an error, because the file may well have been saved.
 - **Show a link/code only from `onRoomCreated`.** Before the server reserves the room, a short code may be taken (900 nameplates): `openRoom` retries `room-exists` with a fresh code (adding a digit every third miss, so a bot can't exhaust them), which must never change on screen while someone reads it out.
 - **The sender is untrusted:** the receiver re-runs `validateManifest` (caps + `sanitizePath`, fail-closed) on the incoming manifest, checks each file's byte count against it, and rejects a duplicate/late `manifest` (only valid while `connecting`).
 - **Streaming sinks are opened inside the Accept user gesture** (`beginAccept`) — `showSaveFilePicker` requires one. Zip entry boundaries (`advanceStreamedZip`: synchronous `endFile`→`startFile`) depend on the serialized receiver. Any failure `abort()`s the sink so no partial output is left.
@@ -275,7 +275,7 @@ Signaling envelopes (SDP/ICE/pubkeys) are **encrypted + HMAC-authenticated** wit
 ## 6. Core Modules
 
 - **A — Cryptography.** §4 in code: pairing-secret parsing, PAKE, ECDH, HKDF schedule, SAS, per-chunk AES-GCM with nonce+AAD discipline, manifest encryption, streaming hash. Small testable API (`deriveSession`, `encryptChunk`, `decryptChunk`, `computeSAS`) with **golden test vectors**. Pure, framework-agnostic.
-- **B — Connection & protocol lifecycle.** Open signaling → relay encrypted envelopes → tear down signaling on connect → stream → graceful `EOF`+hash validate/ACK → ungraceful teardown on `beforeunload`/`pagehide`/`connectionstatechange`. Model transitions with a **typed state machine** (XState or a typed reducer).
+- **B — Connection & protocol lifecycle.** Open signaling → relay encrypted envelopes → tear down signaling on connect → stream → graceful `EOF`+hash validate/ACK → ungraceful teardown on `beforeunload`/`pagehide`/`connectionstatechange`. Transitions are the typed `phase` in `lib/transfer.ts`.
 - **C — Sender (streaming read).** `File.slice(offset, offset+chunkSize)` → encrypt → transport with backpressure. Sliding **unacked window** for resume. Never load the whole file.
 - **D — Transport & reliability.** Honor `bufferedAmount` / `bufferedAmountLowThreshold` (this is what saves multi-GB transfers). Ordered/reliable channel; optional **parallel channels** for throughput; **ACK/resume window** + **ICE restart**.
 - **E — Receiver (streaming write, cross-browser).** Capability-detected, never dead-end: (1) **File System Access API** (Chromium desktop) → stream to disk; (2) **service-worker streamed download** (Firefox/Safari, StreamSaver-style); (3) **OPFS staging** then export; (4) **in-memory Blob** (small files, capped, warned).

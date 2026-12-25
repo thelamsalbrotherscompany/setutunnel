@@ -104,8 +104,13 @@ Bun isn't auto-detected from `bun.lock`).
 > as a **Worker** (Workers Builds, root `signaling/cloudflare`) or add a GitHub
 > Action with [`cloudflare/wrangler-action`](https://github.com/cloudflare/wrangler-action).
 
-Optional: lock the Worker to your origin(s) with `ALLOWED_ORIGINS` (uncomment
-`[vars]` in `wrangler.toml`) so third parties can't use your relay.
+Recommended: lock the Worker to your site so third parties can't use your relay.
+Storing it as a secret keeps it across deploys and leaves local dev open:
+
+```bash
+bunx wrangler secret put ALLOWED_ORIGINS --config signaling/cloudflare/wrangler.toml
+# paste e.g. https://your-domain.example (no trailing slash; separate several with commas)
+```
 
 ---
 

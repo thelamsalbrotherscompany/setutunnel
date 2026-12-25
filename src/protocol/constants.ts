@@ -3,8 +3,6 @@
  * sender, receiver, and manifest validator agree on limits and framing.
  */
 
-export const PROTOCOL_VERSION = 1
-
 /** Default AES-GCM chunk size; tunable within [MIN, MAX] by throughput (§4.4). */
 export const DEFAULT_CHUNK_SIZE = 64 * 1024
 export const MIN_CHUNK_SIZE = 16 * 1024
