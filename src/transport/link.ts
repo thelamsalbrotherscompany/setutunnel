@@ -81,6 +81,11 @@ export class TransportLink {
     return waitForDrain(this.channel)
   }
 
+  /** False once either side has hung up. A network drop alone keeps it true. */
+  get open(): boolean {
+    return this.channel.readyState === 'open'
+  }
+
   /** Resolves when the channel closes, whichever side closed it. */
   closed(): Promise<void> {
     return new Promise((resolve) => {

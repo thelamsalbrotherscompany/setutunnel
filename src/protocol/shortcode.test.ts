@@ -12,6 +12,12 @@ describe('short-code pairing', () => {
     }
   })
 
+  it('draws longer nameplates on request', () => {
+    for (let i = 0; i < 50; i++) {
+      expect(generateShortCode(5)).toMatch(/^[1-9][0-9]{4}-[a-z]+-[a-z]+$/)
+    }
+  })
+
   it('round-trips: parse(generate) yields a roomId + the two words as password', () => {
     const code = generateShortCode()
     const [nameplate, w1, w2] = code.split('-')

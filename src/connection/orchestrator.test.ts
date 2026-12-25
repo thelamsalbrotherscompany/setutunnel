@@ -67,17 +67,24 @@ class PairedChannel implements DuplexChannel {
   removeEventListener(): void {}
 }
 
-function makeConnectorPair(): { a: PeerConnector; b: PeerConnector } {
+function makeConnectorPair(): {
+  a: PeerConnector
+  b: PeerConnector
+  restarts: boolean[]
+} {
   const chA = new PairedChannel()
   const chB = new PairedChannel()
   chA.peer = chB
   chB.peer = chA
   const offer: SessionDescription = { type: 'offer', sdp: 'A-offer' }
   const answer: SessionDescription = { type: 'answer', sdp: 'B-answer' }
+  const restarts: boolean[] = []
   const a: PeerConnector = {
-    async offer() {
+    async offer(restart = false) {
+      restarts.push(restart)
       return offer
     },
+    async connected() {},
     async answer() {
       throw new Error('A is the offerer')
     },
@@ -88,6 +95,7 @@ function makeConnectorPair(): { a: PeerConnector; b: PeerConnector } {
     close() {},
   }
   const b: PeerConnector = {
+    async connected() {},
     async offer() {
       throw new Error('B is the answerer')
     },
@@ -102,7 +110,7 @@ function makeConnectorPair(): { a: PeerConnector; b: PeerConnector } {
     },
     close() {},
   }
-  return { a, b }
+  return { a, b, restarts }
 }
 
 describe('connect() — full handshake over fakes with real crypto', () => {
@@ -263,6 +271,85 @@ describe('connect() — full handshake over fakes with real crypto', () => {
     expect(announced).toBe(true)
     signaling.onClose?.()
     await expect(attempt).rejects.toThrow()
+  })
+
+  describe('reconnect', () => {
+    async function connectedPair() {
+      const signaling = makeSignalingPair()
+      const connectors = makeConnectorPair()
+      const sink = new MemorySink()
+      const base = { roomId: 'room-1', pairingSecret: S }
+      const [a, b] = await Promise.all([
+        connect({
+          ...base,
+          role: 'A',
+          signaling: signaling.a,
+          connector: connectors.a,
+          sink: new MemorySink(),
+        }),
+        connect({
+          ...base,
+          role: 'B',
+          signaling: signaling.b,
+          connector: connectors.b,
+          sink,
+        }),
+      ])
+      return { a, b, sink, restarts: connectors.restarts }
+    }
+    /** A signaling pair that records which room each side asked for. */
+    function recordRooms() {
+      const pair = makeSignalingPair()
+      const rooms: string[] = []
+      const { create } = pair.a
+      const { join } = pair.b
+      pair.a.create = (room) => {
+        rooms.push(room)
+        return create(room)
+      }
+      pair.b.join = (room) => {
+        rooms.push(room)
+        return join(room)
+      }
+      return { ...pair, rooms }
+    }
+
+    it('meets in a private room and carries the same session on', async () => {
+      const { a, b, sink, restarts } = await connectedPair()
+      await a.link.sendFile(new MemorySource(utf8('before ')))
+      const signaling = recordRooms()
+      await Promise.all([a.reconnect(signaling.a), b.reconnect(signaling.b)])
+      await a.link.sendFile(new MemorySource(utf8('after')))
+      await b.link.whenIdle()
+
+      expect(utf8Decode(sink.bytes())).toBe('before after')
+      expect(restarts).toEqual([false, true])
+      const [roomA, roomB] = signaling.rooms
+      expect(roomA).toBe(roomB)
+      expect(roomA).not.toBe('room-1') // a nameplate may be someone else's now
+    })
+
+    it('uses a different room for every session', async () => {
+      const seen = new Set<string>()
+      for (let i = 0; i < 2; i++) {
+        const { a, b } = await connectedPair()
+        const signaling = recordRooms()
+        await Promise.all([a.reconnect(signaling.a), b.reconnect(signaling.b)])
+        for (const room of signaling.rooms) seen.add(room)
+      }
+      expect(seen.size).toBe(2)
+    })
+
+    it('refuses a peer from another session, even one that knows S', async () => {
+      const ours = await connectedPair()
+      const theirs = await connectedPair()
+      const signaling = makeSignalingPair()
+      const attempt = Promise.all([
+        ours.a.reconnect(signaling.a),
+        theirs.b.reconnect(signaling.b),
+      ])
+      await expect(attempt).rejects.toThrow()
+    })
   })
 
   describe('signaling lost mid-handshake', () => {

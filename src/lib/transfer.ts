@@ -85,6 +85,8 @@ export interface TransferSnapshot {
   text: string | null
   /** Sender, once complete: did the receiver report that it saved everything? */
   confirmed: boolean
+  /** The network dropped mid-session and we're repairing it; `phase` stands. */
+  reconnecting: boolean
   error: string | null
 }
 
@@ -102,11 +104,20 @@ export function tryParsePairing(): Pairing | null {
  */
 const LAST_MESSAGE_FLUSH_MS = 1000
 
-/**
- * Fresh codes to try when the server says a nameplate is taken. There are only
- * 900; even with half of them in use, ten misses in a row is about 1 in 1000.
- */
+/** Fresh codes to try when the server says a nameplate is taken. */
 const MAX_CODE_ATTEMPTS = 10
+
+/** After a network drop, keep trying to reconnect for this long, then give up. */
+const RECONNECT_LIMIT_MS = 2 * 60 * 1000
+/** Pause between attempts: starts short, then eases off to spare the relay. */
+const RECONNECT_RETRY_MS = 2000
+const RECONNECT_RETRY_MAX_MS = 10_000
+/** Longest one attempt may wait at the relay before starting over. */
+const RECONNECT_ATTEMPT_MS = 30_000
+
+const HUNG_UP = 'the other device disconnected'
+
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 type Listener = (snapshot: TransferSnapshot) => void
 
@@ -148,6 +159,8 @@ export class TransferController {
   // The consent gate (§4.7): set only as our `accept` goes out, once any disk
   // sink is open. Data arriving while this is false is refused.
   private receiving = false
+  // Every byte is here and being flushed: losing the peer no longer matters.
+  private saving = false
   // Streaming disk-write (§6E, tier 1). When active, decrypted chunks go
   // straight to disk instead of accumulating in `currentParts`: 'file' streams a
   // single file to a FileSystemWritableFileStream; 'zip' streams a multi-file
@@ -162,6 +175,7 @@ export class TransferController {
   private disposed = false
 
   private startedAt = 0
+  private droppedAt = 0
 
   constructor(role: 'sender' | 'receiver') {
     this.snapshot = {
@@ -180,6 +194,7 @@ export class TransferController {
       speed: 0,
       text: null,
       confirmed: false,
+      reconnecting: false,
       error: null,
     }
   }
@@ -213,6 +228,7 @@ export class TransferController {
     }
     this.patch({
       phase: 'error',
+      reconnecting: false,
       error: error instanceof Error ? error.message : String(error),
     })
     this.teardown()
@@ -222,6 +238,7 @@ export class TransferController {
     this.client?.close()
     this.connection?.close()
     this.client = null
+    this.connection = null // it holds the envelope key (§4.6)
     // Discard any half-written streamed output (fail-closed: no partial left).
     if (this.fileSink) {
       void this.fileSink.abort()
@@ -249,15 +266,95 @@ export class TransferController {
     this.teardown()
   }
 
-  private handleDisconnect(): void {
-    const phase = this.snapshot.phase
-    if (phase === 'complete' || phase === 'declined' || phase === 'error')
-      return
-    if (phase === 'confirming') {
+  /** Nothing the connection does from here on can change the outcome. */
+  private get settled(): boolean {
+    const { phase } = this.snapshot
+    return (
+      this.disposed ||
+      this.saving ||
+      phase === 'complete' ||
+      phase === 'declined' ||
+      phase === 'error'
+    )
+  }
+
+  /** Adopt a finished handshake; signaling is done, P2P is up (§3). */
+  private adopt(connection: Connection): void {
+    this.connection = connection
+    this.link = connection.link
+    this.client?.close()
+    this.client = null
+    const { link } = connection
+    // A last message that beat the close may still be decrypting; let it land.
+    void link
+      .closed()
+      .then(() => link.whenIdle())
+      .then(() => this.peerGone(HUNG_UP))
+  }
+
+  /** The other side hung up, or never came back. */
+  private peerGone(reason: string): void {
+    if (this.settled) return
+    if (this.snapshot.phase === 'confirming') {
       this.settleDelivery(false) // everything was sent; we just can't tell
-      return
+    } else {
+      this.fail(new Error(reason))
     }
-    this.fail(new Error('the other device disconnected'))
+  }
+
+  private onNetworkState(state: RTCPeerConnectionState): void {
+    const down = state === 'disconnected' || state === 'failed'
+    if (!this.connection) {
+      // Still in the first handshake: there is no session to repair yet.
+      if (state === 'failed') this.fail(new Error(HUNG_UP))
+    } else if (down) {
+      void this.reconnect()
+    } else if (state === 'connected' && this.snapshot.reconnecting) {
+      this.resumed() // possibly all by itself, so call off any attempt
+      this.client?.close()
+    }
+  }
+
+  private resumed(): void {
+    this.startedAt += performance.now() - this.droppedAt // keep speed honest
+    this.patch({ reconnecting: false })
+  }
+
+  /**
+   * Repair a dropped connection. Both devices notice the drop on their own and
+   * meet again at the relay, so just keep trying until they overlap. The page may
+   * sleep in between, which is why this goes by the clock and not a timer.
+   */
+  private async reconnect(): Promise<void> {
+    const connection = this.connection
+    if (!connection || this.settled || this.snapshot.reconnecting) return
+    this.droppedAt = performance.now()
+    this.patch({ reconnecting: true })
+    const pending = () => !this.settled && this.snapshot.reconnecting
+    const deadline = Date.now() + RECONNECT_LIMIT_MS
+    let pause = RECONNECT_RETRY_MS
+
+    while (pending() && Date.now() < deadline) {
+      const client = new SignalingClient(SIGNALING_URL)
+      this.client = client
+      const timer = setTimeout(() => client.close(), RECONNECT_ATTEMPT_MS)
+      try {
+        await client.connect()
+        await connection.reconnect(client)
+        if (pending()) this.resumed()
+      } catch {
+        // Offline, or the other device isn't back yet.
+        if (pending()) await wait(Math.min(pause, deadline - Date.now()))
+        pause = Math.min(pause * 1.5, RECONNECT_RETRY_MAX_MS)
+      } finally {
+        clearTimeout(timer)
+        client.close()
+        if (this.client === client) this.client = null
+      }
+    }
+    if (!pending()) return
+    this.patch({ reconnecting: false })
+    this.peerGone('the connection dropped and could not be restored')
   }
 
   // ---- Sender ----
@@ -302,10 +399,7 @@ export class TransferController {
         loadIceServers(), // fetches an ephemeral TURN cred if configured (§5)
       ])
       const connection = await this.openRoom(pairingMode, client, iceServers)
-      this.connection = connection
-      this.link = connection.link
-      this.client.close() // signaling done; P2P is up (§3)
-      this.client = null
+      this.adopt(connection)
 
       // Offer the payload; wait for consent before streaming.
       this.patch({ sas: connection.sas, phase: 'consent' })
@@ -329,7 +423,9 @@ export class TransferController {
     iceServers: RTCIceServer[],
   ): Promise<Connection> {
     for (let attempt = 1; ; attempt++) {
-      const { roomId, auth, display } = this.newRendezvous(pairingMode)
+      // Crowded? Every third miss adds a digit, so nobody can use up the codes.
+      const digits = 3 + Math.floor((attempt - 1) / 3)
+      const { roomId, auth, display } = this.newRendezvous(pairingMode, digits)
       this.transferId = roomId
       try {
         return await connect({
@@ -339,7 +435,7 @@ export class TransferController {
           signaling: client,
           connector: createWebRtcConnector('A', {
             iceServers,
-            onDisconnect: () => this.handleDisconnect(),
+            onStateChange: (state) => this.onNetworkState(state),
           }),
           onRoomCreated: () => this.patch({ phase: 'waiting', ...display }),
           sink: noopSink(),
@@ -369,13 +465,16 @@ export class TransferController {
    * Pick a rendezvous and how the receiver will authenticate: a link with S in
    * the URL fragment, or a spoken short code driving SPAKE2 (§4.3).
    */
-  private newRendezvous(pairingMode: PairingMode): {
+  private newRendezvous(
+    pairingMode: PairingMode,
+    codeDigits: number,
+  ): {
     roomId: string
     auth: { pairingSecret?: Uint8Array; pakeCode?: string }
     display: Partial<TransferSnapshot>
   } {
     if (pairingMode === 'code') {
-      const code = generateShortCode()
+      const code = generateShortCode(codeDigits)
       const { roomId, password } = parseShortCode(code)
       return { roomId, auth: { pakeCode: password }, display: { code } }
     }
@@ -396,7 +495,9 @@ export class TransferController {
       this.sending = true // ignore a duplicate accept (would interleave sends)
       this.patch({ phase: 'transferring' })
       this.startedAt = performance.now()
-      const delivery = this.awaitDelivery(this.link)
+      const delivery = new Promise<boolean>((resolve) => {
+        this.settleDelivery = resolve
+      })
       try {
         for (let i = 0; i < this.outgoing.length; i++) {
           this.patch({ currentIndex: i })
@@ -420,7 +521,7 @@ export class TransferController {
         // last frames may still be in flight and closing would drop them.
         this.teardown()
       } catch (error) {
-        this.fail(error)
+        this.fail(this.link.open ? error : new Error(HUNG_UP))
       }
     } else if (event.message.type === 'received') {
       this.settleDelivery(true)
@@ -428,19 +529,6 @@ export class TransferController {
       this.patch({ phase: 'declined' })
       this.teardown()
     }
-  }
-
-  /** True once the receiver reports it saved everything; false if it hangs up. */
-  private awaitDelivery(link: TransportLink): Promise<boolean> {
-    return new Promise((resolve) => {
-      this.settleDelivery = resolve
-      // A `received` that beat the close may still be decrypting, so let the
-      // queued frames finish before concluding that none came.
-      void link
-        .closed()
-        .then(() => link.whenIdle())
-        .then(() => resolve(false))
-    })
   }
 
   // ---- Receiver ----
@@ -494,16 +582,13 @@ export class TransferController {
         signaling: this.client,
         connector: createWebRtcConnector('B', {
           iceServers,
-          onDisconnect: () => this.handleDisconnect(),
+          onStateChange: (state) => this.onNetworkState(state),
         }),
         sink,
         events: { onReceive: (event) => this.onReceiverEvent(event) },
         onReceiveError: (error) => this.fail(error),
       })
-      this.connection = connection
-      this.link = connection.link
-      this.client.close()
-      this.client = null
+      this.adopt(connection)
       this.patch({ sas: connection.sas })
     } catch (error) {
       this.fail(error)
@@ -631,6 +716,7 @@ export class TransferController {
    */
   private async finishStreamedFile(): Promise<void> {
     if (!this.byteCountOk()) return
+    this.saving = true
     try {
       await this.fileSink?.close()
     } catch (error) {
@@ -667,6 +753,7 @@ export class TransferController {
       return
     }
 
+    this.saving = true
     try {
       await this.zipWriter?.finish()
     } catch (error) {
@@ -783,7 +870,7 @@ export class TransferController {
       await link.sendControl({ type, transferId: this.transferId })
       await Promise.race([
         link.closed(), // the sender hangs up as soon as it has the message
-        new Promise((resolve) => setTimeout(resolve, LAST_MESSAGE_FLUSH_MS)),
+        wait(LAST_MESSAGE_FLUSH_MS),
       ])
     } catch {
       // The sender is already gone — nobody left to tell.

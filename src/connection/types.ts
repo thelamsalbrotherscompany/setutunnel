@@ -23,14 +23,19 @@ export interface DuplexChannel extends DataChannelLike {
  * relay is needed for v0.
  */
 export interface PeerConnector {
-  /** Offerer (A): create the data channel and a complete offer. */
-  offer(): Promise<SessionDescription>
+  /**
+   * Offerer (A): a complete offer. `restart` renews the network path (an ICE
+   * restart) and keeps the open channel, including whatever it has queued.
+   */
+  offer(restart?: boolean): Promise<SessionDescription>
   /** Answerer (B): apply the remote offer, return a complete answer. */
   answer(remote: SessionDescription): Promise<SessionDescription>
   /** Offerer (A): apply the remote answer. */
   accept(remote: SessionDescription): Promise<void>
   /** Resolves with the open DataChannel (A created it; B received it). */
   channel(): Promise<DuplexChannel>
+  /** Resolves once the network path is up; rejects if it can't be brought up. */
+  connected(): Promise<void>
   close(): void
 }
 

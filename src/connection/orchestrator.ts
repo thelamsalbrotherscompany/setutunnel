@@ -1,4 +1,12 @@
-import { fromBase64, toBase64, utf8, zeroize } from '../crypto/bytes'
+import { sha256 } from '@noble/hashes/sha2.js'
+import {
+  concatBytes,
+  fromBase64,
+  toBase64,
+  toHex,
+  utf8,
+  zeroize,
+} from '../crypto/bytes'
 import {
   decryptEnvelope,
   deriveEnvelopeKey,
@@ -12,7 +20,11 @@ import { SignalingError } from '../signaling/protocol'
 import { TransportLink, type TransportLinkEvents } from '../transport/link'
 import type { ChunkSink } from '../transport/receiver'
 import { decodeHandshake, encodeHandshake } from './handshake'
-import type { PeerConnector, SignalingChannel } from './types'
+import type {
+  PeerConnector,
+  SessionDescription,
+  SignalingChannel,
+} from './types'
 
 /**
  * Ordered queue over the signaling relay: the peer may send several messages in
@@ -20,7 +32,7 @@ import type { PeerConnector, SignalingChannel } from './types'
  * envelope). `next()` yields them in arrival order, buffering any that arrive
  * before they're awaited.
  */
-function relayQueue(signaling: SignalingChannel): { next(): Promise<string> } {
+function relayQueue(signaling: SignalingChannel): Relay {
   const buffered: string[] = []
   const waiters: ((payload: string) => void)[] = []
   signaling.onRelay = (payload) => {
@@ -107,6 +119,12 @@ export interface Connection {
   session: Session
   sas: Sas
   link: TransportLink
+  /**
+   * Make one attempt at repairing a dropped network path, over a fresh signaling
+   * socket. Only the path changes: the session keys, nonce counters and channel
+   * all carry on, so whatever was in flight still arrives, once and in order.
+   */
+  reconnect(signaling: SignalingChannel): Promise<void>
   close(): void
 }
 
@@ -119,7 +137,7 @@ export interface Connection {
 async function derivePairingSecret(
   options: ConnectOptions,
   role: ConnectRole,
-  relay: { next(): Promise<string> },
+  relay: Relay,
   signaling: SignalingChannel,
 ): Promise<{ secret: Uint8Array; ephemeral: boolean }> {
   if (options.pakeCode !== undefined) {
@@ -143,13 +161,19 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
   }
 }
 
-async function handshake(options: ConnectOptions): Promise<Connection> {
-  const { role, roomId, signaling, connector } = options
+interface Relay {
+  next(): Promise<string>
+}
+
+/** Meet the peer in a room: A creates it and waits; B joins. */
+async function meet(
+  role: ConnectRole,
+  roomId: string,
+  signaling: SignalingChannel,
+  onRoomCreated?: () => void,
+): Promise<Relay> {
   const lost = signalingLoss(signaling)
   const queue = relayQueue(signaling) // installs signaling.onRelay
-  const relay = { next: () => Promise.race([queue.next(), lost]) }
-
-  // 1. Establish the room (A creates + waits for B; B joins).
   if (role === 'A') {
     let deliverJoined: () => void = () => {}
     const peerJoined = new Promise<void>((resolve) => {
@@ -157,11 +181,85 @@ async function handshake(options: ConnectOptions): Promise<Connection> {
     })
     signaling.onPeerJoined = () => deliverJoined()
     await signaling.create(roomId)
-    options.onRoomCreated?.()
+    onRoomCreated?.()
     await Promise.race([peerJoined, lost])
   } else {
     await signaling.join(roomId)
   }
+  return { next: () => Promise.race([queue.next(), lost]) }
+}
+
+interface ExchangeOptions {
+  role: ConnectRole
+  roomId: string
+  signaling: SignalingChannel
+  relay: Relay
+  connector: PeerConnector
+  envelopeKey: CryptoKey
+  /** This peer's ephemeral X25519 public key. */
+  publicKey: Uint8Array
+  /** Set on a reconnect: the peer must be the one we already have a session with. */
+  expectedPeerKey?: Uint8Array
+}
+
+/**
+ * Swap SDPs + X25519 pubkeys in encrypted envelopes (non-trickle ICE: exactly
+ * one each way). Returns the peer's public key.
+ */
+async function exchangeEnvelopes(
+  options: ExchangeOptions,
+): Promise<Uint8Array> {
+  const { role, roomId, connector, envelopeKey, expectedPeerKey } = options
+
+  const send = async (description: SessionDescription) => {
+    const mine = encodeHandshake({ description, publicKey: options.publicKey })
+    options.signaling.sendRelay(
+      toBase64(await encryptEnvelope(envelopeKey, role, roomId, mine)),
+    )
+  }
+  const receive = async (type: SessionDescription['type']) => {
+    const theirs = decodeHandshake(
+      await decryptEnvelope(
+        envelopeKey,
+        role,
+        roomId,
+        fromBase64(await options.relay.next()),
+      ),
+    )
+    if (theirs.description.type !== type) {
+      throw new Error(`connect: expected an ${type} from the peer`)
+    }
+    if (expectedPeerKey && toHex(theirs.publicKey) !== toHex(expectedPeerKey)) {
+      throw new Error('connect: a different peer tried to reconnect')
+    }
+    return theirs
+  }
+
+  if (role === 'A') {
+    await send(await connector.offer(expectedPeerKey !== undefined))
+    const theirs = await receive('answer')
+    await connector.accept(theirs.description)
+    return theirs.publicKey
+  }
+  const theirs = await receive('offer')
+  await send(await connector.answer(theirs.description))
+  return theirs.publicKey
+}
+
+/**
+ * Where two peers meet again after a drop. Both ephemeral public keys only ever
+ * crossed the server encrypted, so nobody else can work this id out — unlike a
+ * short code's nameplate, which someone else may be using by then.
+ */
+function reconnectRoomId(keyA: Uint8Array, keyB: Uint8Array): string {
+  return toHex(sha256(concatBytes(utf8('setu/reconnect/v1'), keyA, keyB)))
+}
+
+async function handshake(options: ConnectOptions): Promise<Connection> {
+  const { role, roomId, signaling, connector } = options
+
+  // 1. Establish the room (A creates + waits for B; B joins).
+  const relay = await meet(role, roomId, signaling, options.onRoomCreated)
 
   // 2. Derive the pairing secret S — from the code via SPAKE2 (short-code mode),
   //    or straight from the link fragment (Link/QR mode). The SPAKE2 message is
@@ -176,53 +274,16 @@ async function handshake(options: ConnectOptions): Promise<Connection> {
   const envelopeKey = await deriveEnvelopeKey(pairingSecret, roomId)
   const myKeys = generateKeyPair()
 
-  // 3. Encrypted envelope exchange (non-trickle ICE: exactly one each way).
-  let peerPublicKey: Uint8Array
-  if (role === 'A') {
-    const offer = await connector.offer()
-    const mine = encodeHandshake({
-      description: offer,
-      publicKey: myKeys.publicKey,
-    })
-    signaling.sendRelay(
-      toBase64(await encryptEnvelope(envelopeKey, 'A', roomId, mine)),
-    )
-
-    const theirs = decodeHandshake(
-      await decryptEnvelope(
-        envelopeKey,
-        'A',
-        roomId,
-        fromBase64(await relay.next()),
-      ),
-    )
-    if (theirs.description.type !== 'answer') {
-      throw new Error('connect: expected an answer from the peer')
-    }
-    await connector.accept(theirs.description)
-    peerPublicKey = theirs.publicKey
-  } else {
-    const theirs = decodeHandshake(
-      await decryptEnvelope(
-        envelopeKey,
-        'B',
-        roomId,
-        fromBase64(await relay.next()),
-      ),
-    )
-    if (theirs.description.type !== 'offer') {
-      throw new Error('connect: expected an offer from the peer')
-    }
-    const answer = await connector.answer(theirs.description)
-    const mine = encodeHandshake({
-      description: answer,
-      publicKey: myKeys.publicKey,
-    })
-    signaling.sendRelay(
-      toBase64(await encryptEnvelope(envelopeKey, 'B', roomId, mine)),
-    )
-    peerPublicKey = theirs.publicKey
-  }
+  // 3. Encrypted envelope exchange.
+  const peerPublicKey = await exchangeEnvelopes({
+    role,
+    roomId,
+    signaling,
+    relay,
+    connector,
+    envelopeKey,
+    publicKey: myKeys.publicKey,
+  })
 
   const sharedSecret = computeSharedSecret(myKeys.secretKey, peerPublicKey)
   const session = await deriveSession({
@@ -253,6 +314,23 @@ async function handshake(options: ConnectOptions): Promise<Connection> {
     session,
     sas: session.sas,
     link,
+    async reconnect(signaling) {
+      const room =
+        role === 'A'
+          ? reconnectRoomId(myKeys.publicKey, peerPublicKey)
+          : reconnectRoomId(peerPublicKey, myKeys.publicKey)
+      await exchangeEnvelopes({
+        role,
+        roomId: room,
+        signaling,
+        relay: await meet(role, room, signaling),
+        connector,
+        envelopeKey,
+        publicKey: myKeys.publicKey,
+        expectedPeerKey: peerPublicKey,
+      })
+      await connector.connected()
+    },
     close: () => connector.close(),
   }
 }

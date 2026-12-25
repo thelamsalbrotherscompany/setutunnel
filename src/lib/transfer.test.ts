@@ -19,10 +19,20 @@ const mocks = vi.hoisted(() => ({
   drained: vi.fn(),
   openStreamSink: vi.fn(),
   canStream: false,
+  reconnect: vi.fn(),
+  network: (_state: RTCPeerConnectionState) => {},
 }))
 
 vi.mock('../connection/orchestrator', () => ({ connect: mocks.connect }))
-vi.mock('../transport/webrtc', () => ({ createWebRtcConnector: () => ({}) }))
+vi.mock('../transport/webrtc', () => ({
+  createWebRtcConnector: (
+    _role: string,
+    options: { onStateChange: typeof mocks.network },
+  ) => {
+    mocks.network = options.onStateChange
+    return {}
+  },
+}))
 vi.mock('../signaling/client', () => ({
   SignalingClient: class {
     async connect() {}
@@ -55,6 +65,7 @@ function fakeLink() {
     drained: mocks.drained,
     closed: () => closed,
     whenIdle: async () => {},
+    open: true,
   }
   return { link, hangUp }
 }
@@ -68,6 +79,7 @@ async function connectedSender() {
     return {
       sas: { number: '1234', emoji: [] },
       link,
+      reconnect: mocks.reconnect,
       close: mocks.closeConnection,
     }
   })
@@ -83,13 +95,14 @@ async function connectedSender() {
 
 /** A receiver that finished the handshake; `peer` plays the sender. */
 async function connectedReceiver() {
-  const { link } = fakeLink()
+  const { link, hangUp } = fakeLink()
   let options: ConnectOptions | undefined
   mocks.connect.mockImplementation(async (received: ConnectOptions) => {
     options = received
     return {
       sas: { number: '1234', emoji: [] },
       link,
+      reconnect: mocks.reconnect,
       close: mocks.closeConnection,
     }
   })
@@ -127,7 +140,7 @@ async function connectedReceiver() {
     },
   }
   const disconnect = () => onReceiveError?.(new Error('dropped'))
-  return { controller, peer, disconnect }
+  return { controller, peer, disconnect, hangUp }
 }
 
 beforeEach(() => {
@@ -135,6 +148,7 @@ beforeEach(() => {
   mocks.sendControl.mockResolvedValue(undefined)
   mocks.sendFile.mockResolvedValue(undefined)
   mocks.drained.mockResolvedValue(undefined)
+  mocks.reconnect.mockReset().mockResolvedValue(undefined)
   mocks.canStream = false
 })
 
@@ -341,8 +355,8 @@ describe('short-code clashes', () => {
     await controller.startSend([file], 'code')
     expect(controller.state.phase).toBe('error')
     expect(controller.state.error).toMatch(/busy/)
+    expect(mocks.connect.mock.calls).toHaveLength(10)
     expect(controller.state.code).toBeNull()
-    expect(mocks.connect).toHaveBeenCalledTimes(10)
   })
 
   it('does not retry other failures', async () => {
@@ -351,5 +365,90 @@ describe('short-code clashes', () => {
     await controller.startSend([file], 'code')
     expect(controller.state.error).toBe('offline')
     expect(mocks.connect).toHaveBeenCalledOnce()
+  })
+})
+
+describe('network drops', () => {
+  it('repairs the connection without disturbing the phase', async () => {
+    const { controller, peer } = await connectedReceiver()
+    peer.manifest()
+    let repaired: () => void = () => {}
+    mocks.reconnect.mockReturnValue(
+      new Promise<void>((resolve) => {
+        repaired = resolve
+      }),
+    )
+    mocks.network('disconnected')
+    mocks.network('failed') // the same drop, reported again
+    expect(controller.state.reconnecting).toBe(true)
+    expect(controller.state.phase).toBe('consent')
+    await vi.waitFor(() => expect(mocks.reconnect).toHaveBeenCalled())
+    repaired()
+    await vi.waitFor(() => expect(controller.state.reconnecting).toBe(false))
+    expect(mocks.reconnect).toHaveBeenCalledOnce()
+    expect(controller.state.phase).toBe('consent')
+  })
+
+  it('stands down if the network comes back by itself', async () => {
+    const { controller } = await connectedReceiver()
+    mocks.reconnect.mockReturnValue(new Promise(() => {}))
+    mocks.network('disconnected')
+    mocks.network('connected')
+    expect(controller.state.reconnecting).toBe(false)
+  })
+
+  it('retries, then gives up after two minutes', async () => {
+    vi.useFakeTimers()
+    try {
+      const { controller, peer } = await connectedReceiver()
+      peer.manifest()
+      mocks.reconnect.mockRejectedValue(new Error('room-not-found'))
+      mocks.network('failed')
+      await vi.advanceTimersByTimeAsync(110_000)
+      expect(controller.state.phase).toBe('consent')
+      expect(mocks.reconnect.mock.calls.length).toBeGreaterThan(10)
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(controller.state.phase).toBe('error')
+      expect(controller.state.reconnecting).toBe(false)
+      expect(mocks.closeConnection).toHaveBeenCalled()
+
+      const attempts = mocks.reconnect.mock.calls.length
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(mocks.reconnect.mock.calls.length).toBe(attempts)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not wait for a peer that hung up on purpose', async () => {
+    const { controller, peer, hangUp } = await connectedReceiver()
+    peer.manifest()
+    hangUp()
+    await vi.waitFor(() => expect(controller.state.phase).toBe('error'))
+    expect(mocks.reconnect).not.toHaveBeenCalled()
+  })
+
+  it('finishes saving a complete file even if the sender leaves', async () => {
+    mocks.canStream = true
+    let flush: () => void = () => {}
+    const sink = {
+      write: vi.fn().mockResolvedValue(undefined),
+      close: () =>
+        new Promise<void>((resolve) => {
+          flush = resolve
+        }),
+      abort: vi.fn().mockResolvedValue(undefined),
+    }
+    mocks.openStreamSink.mockResolvedValue(sink)
+    const { controller, peer, hangUp } = await connectedReceiver()
+    peer.manifest()
+    controller.accept()
+    await vi.waitFor(() => expect(mocks.sendControl).toHaveBeenCalled())
+    await peer.data()
+    hangUp()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(sink.abort).not.toHaveBeenCalled()
+    flush()
+    await vi.waitFor(() => expect(controller.state.phase).toBe('complete'))
   })
 })

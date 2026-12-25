@@ -505,6 +505,16 @@ function Stage({
       <span data-testid="phase" className="sr-only">
         {snap.phase}
       </span>
+      {snap.reconnecting && (
+        <p
+          role="status"
+          data-testid="reconnecting"
+          className="mb-5 flex items-center justify-center gap-2 rounded-xl border border-amber-500/25 bg-amber-500/8 px-4 py-2.5 text-xs font-medium text-amber-700 dark:text-amber-300/90"
+        >
+          <SpinnerIcon className="h-3.5 w-3.5 shrink-0 animate-spin motion-reduce:animate-none" />
+          Connection lost. Reconnecting — keep both devices open.
+        </p>
+      )}
       {showHeader && (
         <div className="mb-6 text-center">
           <h1 className="text-2xl font-semibold tracking-tight text-foreground sm:text-[26px]">

@@ -73,10 +73,10 @@ Crypto      src/crypto/ — Module A: X25519, HKDF schedule, AEAD, SAS, SPAKE2, 
 Signaling   src/signaling/ — protocol (parseClientMessage) · rooms (RoomManager) · turn · client (browser)
 ```
 
-- **Pure vs browser-only.** `crypto`, `protocol`, `connection`, `transport` (except `webrtc.ts`), and `signaling/{protocol,rooms,turn,origin}` are IO- and DOM-free; they depend on abstractions (`PeerConnector`, `SignalingChannel`, `DataChannelLike`), which is what lets Vitest cover the whole handshake + transfer headlessly with fakes and real crypto (`orchestrator.test.ts`, `loopback.test.ts`, `link.test.ts`). `transport/webrtc.ts`, `signaling/client.ts`, `lib/sw-download.ts`, and the FSA path of `lib/file-sink.ts` are browser-only and verified **only** by Playwright.
-- **One relay core, two runtimes.** `signaling/server.ts` (`Bun.serve`) and `signaling/cloudflare/worker.ts` (Worker + `SignalingRoom` Durable Object, SQLite-backed for the free plan) both import `src/signaling/{protocol,rooms,turn,origin}` — keep those files free of DOM, Bun, and Workers APIs. The Worker uses a **single coordinator DO** (`idFromName('global')`) because the roomId travels inside the `create`/`join` message, not the URL; per-room sharding would need roomId-in-URL routing. The relay routes opaque blobs only (zero-knowledge).
+- **Pure vs browser-only.** `crypto`, `protocol`, `connection`, `transport` (except `webrtc.ts`), and `signaling/{protocol,rooms,turn,origin,limits}` are IO- and DOM-free; they depend on abstractions (`PeerConnector`, `SignalingChannel`, `DataChannelLike`), which is what lets Vitest cover the whole handshake + transfer headlessly with fakes and real crypto (`orchestrator.test.ts`, `loopback.test.ts`, `link.test.ts`). `transport/webrtc.ts`, `signaling/client.ts`, `lib/sw-download.ts`, and the FSA path of `lib/file-sink.ts` are browser-only and verified **only** by Playwright.
+- **One relay core, two runtimes.** `signaling/server.ts` (`Bun.serve`) and `signaling/cloudflare/worker.ts` (Worker + `SignalingRoom` Durable Object, SQLite-backed for the free plan) both import `src/signaling/{protocol,rooms,turn,origin,limits}` — keep those files free of DOM, Bun, and Workers APIs. The Worker uses a **single coordinator DO** (`idFromName('global')`) because the roomId travels inside the `create`/`join` message, not the URL; per-room sharding would need roomId-in-URL routing. The relay routes opaque blobs only (zero-knowledge).
 - **Receive output ladder (§6E)** in `lib/file-sink.ts` (`streamToDiskAvailable`, `openStreamSink`): tier 1 File System Access (`FsaFileSink`) → tier 2 service-worker stream (`public/dl/sw.js`, its own `/dl/` scope, independent of Workbox; warmed up in `main.tsx` on non-FSA browsers) → tier 4 in-RAM Blob. Streaming applies above `resolveStreamThreshold` (default 256 MiB). One file → direct download; 2+ files or a folder → one zip (`ZipStreamWriter` when streaming — sink-agnostic, fflate store mode; `zipSync` in RAM otherwise). Text snippets are a `text/plain` file with manifest `kind: 'text'`, shown inline instead of downloaded.
-- **E2E layout.** `e2e/transfer.spec.ts` drives `e2e/harness.html` (raw DataChannel, served by Vite under `/e2e/`, excluded from Workbox's `navigateFallback`). `ui.spec.ts` drives the real UI across two browser contexts and byte-verifies downloads. `a11y.spec.ts` runs axe: zero serious/critical WCAG 2.x A/AA violations, `color-contrast` enforced. Chromium launches with `--disable-features=WebRtcHideLocalIpsWithMdns` so two local contexts connect without STUN.
+- **E2E layout.** `e2e/reconnect.spec.ts` routes WebRTC through UDP forwarders it can cut. `e2e/transfer.spec.ts` drives `e2e/harness.html` (raw DataChannel, served by Vite under `/e2e/`, excluded from Workbox's `navigateFallback`). `ui.spec.ts` drives the real UI across two browser contexts and byte-verifies downloads. `a11y.spec.ts` runs axe: zero serious/critical WCAG 2.x A/AA violations, `color-contrast` enforced. Chromium launches with `--disable-features=WebRtcHideLocalIpsWithMdns` so two local contexts connect without STUN.
 
 ### Invariants & gotchas (each one was a real bug — don't regress)
 
@@ -85,8 +85,12 @@ Signaling   src/signaling/ — protocol (parseClientMessage) · rooms (RoomManag
 - **`TransportLink` serializes incoming frames** (`whenIdle()`): a live DataChannel can fire `message` mid-decrypt, and the `Receiver` requires strictly monotonic `seq` (gap ⇒ fail closed).
 - **Multi-file is delimited by counting `isFinal` frames** (no wire-format change). The `Receiver` resets its per-file hasher after each `isFinal` — otherwise `@noble/hashes` throws "digest() already called" on file 2.
 - **The sender must NOT close its `RTCPeerConnection` when `sendFile` resolves** — that only means frames are *buffered*, not delivered; closing drops the in-flight tail. It closes once the receiver confirms, or is gone.
+- **Reconnecting repairs the path, not the session** (`Connection.reconnect`): an ICE restart, signaled in a room derived from both ephemeral public keys. The DataChannel, session keys, nonce counters and queued bytes all carry on, so there is no ACK window and nothing is re-sent by us. `phase` never changes; `snapshot.reconnecting` is the only sign. After 2 minutes the controller gives up.
+- **Drop vs. goodbye:** 'disconnected'/'failed' is a network drop ⇒ reconnect; the DataChannel *closing* means the peer hung up ⇒ fail at once. Browsers report a hang-up with `connectionState` still 'connected', so don't infer it from that.
+- **Never read `iceGatheringState` to see if an offer/answer is ready** — after an ICE restart it still says 'complete' from last time and the SDP has no candidates. Use `nextIceGathering`.
+- **Relay abuse limits** live in `src/signaling/limits.ts`, shared by both runtimes and keyed by client address in memory only. Loopback/private addresses are exempt (a proxy or local dev can't be told apart), so the Bun relay **behind a proxy needs `TRUST_PROXY=1`** or only the global caps apply. Anything that opens more sockets per user must still fit the budgets — reconnecting has a test for it.
 - **"Delivered!" means saved, not sent.** After `link.drained()` the sender sits in `confirming` until the receiver's `received` message, which goes out only once the sink is closed (`finishReceive`). If the channel closes first, the sender ends `complete` with `confirmed: false` ("Sent, but not confirmed") — never an error, because receivers that predate the message just hang up.
-- **Show a link/code only from `onRoomCreated`.** Before the server reserves the room, a short code may be taken (900 nameplates): `openRoom` retries `room-exists` with a fresh code, which must never change on screen while someone reads it out.
+- **Show a link/code only from `onRoomCreated`.** Before the server reserves the room, a short code may be taken (900 nameplates): `openRoom` retries `room-exists` with a fresh code (adding a digit every third miss, so a bot can't exhaust them), which must never change on screen while someone reads it out.
 - **The sender is untrusted:** the receiver re-runs `validateManifest` (caps + `sanitizePath`, fail-closed) on the incoming manifest, checks each file's byte count against it, and rejects a duplicate/late `manifest` (only valid while `connecting`).
 - **Streaming sinks are opened inside the Accept user gesture** (`beginAccept`) — `showSaveFilePicker` requires one. Zip entry boundaries (`advanceStreamedZip`: synchronous `endFile`→`startFile`) depend on the serialized receiver. Any failure `abort()`s the sink so no partial output is left.
 - **Consent is enforced in the controller, not just the UI (§4.7):** any data frame arriving before our `accept` goes out (or after a decline) fails closed (`assertConsent`). Without it a modified sender could stream right after its manifest and have the file saved unprompted.
@@ -104,7 +108,7 @@ Signaling   src/signaling/ — protocol (parseClientMessage) · rooms (RoomManag
 - **`connect()` takes its own copy of `S`** (so teardown's zeroize can't corrupt an in-flight handshake) and zeroizes the SPAKE2-derived `S` after `deriveSession`.
 - **SPAKE2's M/N come from `ristretto255_hasher.deriveToCurve`** (RFC 9496 element derivation over 64 uniform bytes = noble v1's `RistrettoPoint.hashToCurve`). noble v2's `hashToCurve` is the RFC 9380 DST construction and yields *different* points — swapping it in breaks interop with every deployed peer. The golden vector in `spake2.test.ts` catches it.
 - **Short code** `<nameplate>-<word>-<word>` (e.g. `742-otter-anvil`): nameplate → opaque roomId, words → SPAKE2 password. The password must **never** feed the roomId, or it becomes offline-guessable (unit-tested invariant).
-- **The signaling socket closes as soon as P2P is up** (§3). It uses `wss://` on https pages (`lib/config.ts`). A `connectionstatechange` → `failed` surfaces as a clean error, not a frozen progress bar.
+- **The signaling socket closes as soon as P2P is up** (§3). It uses `wss://` on https pages (`lib/config.ts`). It is reopened only to reconnect.
 - **`sendWithBackpressure` rejects a parked drain-wait if the channel closes/errors**, so a stuck send unwinds instead of hanging.
 - `webkitdirectory` (folder picker) is set via a ref — it isn't in the React types.
 
@@ -120,11 +124,11 @@ Client — `VITE_*` vars are **inlined at build time** (rebuild after changing; 
 | `VITE_STREAM_THRESHOLD_BYTES` | Stream-to-disk threshold (runtime override: `localStorage['setu:streamThreshold']`). |
 | `VITE_GITHUB_URL` | Repo link in the help dialog. |
 
-Signaling servers (both runtimes): `ALLOWED_ORIGINS` (optional origin allowlist for sockets **and** `/turn`, shared by both runtimes in `src/signaling/origin.ts`); `TURN_URLS` + `TURN_SECRET` (+ optional `TURN_TTL`) enable `GET /turn`, which mints coturn REST-API credentials (`src/signaling/turn.ts`) and 404s when unconfigured; `PORT` (Bun only, default 8787). Self-host: `signaling/Dockerfile` + root `docker-compose.yml` (`--profile turn` adds coturn from `infra/coturn/turnserver.conf`). The Worker's config is `signaling/cloudflare/wrangler.toml`; `public/_redirects` is the Pages SPA fallback for pairing deep links.
+Signaling servers (both runtimes): `ALLOWED_ORIGINS` (optional origin allowlist for sockets **and** `/turn`, shared by both runtimes in `src/signaling/origin.ts`); `TURN_URLS` + `TURN_SECRET` (+ optional `TURN_TTL`) enable `GET /turn`, which mints coturn REST-API credentials (`src/signaling/turn.ts`) and 404s when unconfigured; `PORT` (Bun only, default 8787); `TRUST_PROXY=1` (Bun only) reads the client address from the last `X-Forwarded-For` entry. Self-host: `signaling/Dockerfile` + root `docker-compose.yml` (`--profile turn` adds coturn from `infra/coturn/turnserver.conf`). The Worker's config is `signaling/cloudflare/wrangler.toml`; `public/_redirects` is the Pages SPA fallback for pairing deep links.
 
 ### Not built yet (the spec below describes these — don't assume they exist)
 
-- **Resumable transfers** — no ACK window, no ICE restart; a drop ends the transfer with an error.
+- **Resuming after a closed tab or a reload** — a dropped *network* is repaired (see invariants), but once a page is gone its keys are too, by design.
 - **Whole-file SHA-256 in `EOF`** — `EofMessage` is defined in `protocol/messages.ts` (and used by `loopback.test.ts`), but the app neither sends nor verifies it. Per-chunk GCM + monotonic `seq` + the manifest byte-count check cover integrity today.
 - §6E tier 3 (OPFS staging), Web Share Target, i18n (UI copy is inline in components), local history, a settings screen, the opt-in malware-hash lookup.
 - **Web Workers** for crypto/IO — everything currently runs on the main thread.
@@ -180,7 +184,7 @@ Tie-breakers, top-down, when a decision is ambiguous:
 ```
 
 - **Signaling teardown:** the moment `connectionState === "connected"` **and** the DataChannel is open, close the signaling socket. Rooms are transient in-memory objects, GC'd on disconnect or TTL (default 10 min unclaimed).
-- **Reconnection:** on a mid-transfer drop, briefly re-open signaling for an **ICE restart** and resume from the last acknowledged chunk. Re-signaling reuses the already-derived session keys — no re-verification. *(Not built yet — §0.)*
+- **Reconnection:** on a mid-transfer drop, briefly re-open signaling for an **ICE restart** and resume from the last acknowledged chunk. Re-signaling reuses the already-derived session keys — no re-verification. *(Built as an ICE restart that keeps the channel, so no chunk ACKs are needed — §0.)*
 
 ---
 
@@ -316,10 +320,10 @@ Target: heavy crypto/IO runs **off the main thread** in **Web Workers** so the U
 ## 10. Roadmap
 
 - **v0 (MVP):** Link/QR pairing · single-file streaming · AES-256-GCM + ECDH/HKDF · backpressure · STUN · graceful teardown · installable PWA. — **done**
-- **v1:** Short-code + PAKE + SAS · TURN fallback · resumable transfers · multi-file/folder · cross-browser receiver fallbacks · Web Share Target · i18n + a11y pass. — **done except** resumable transfers, Web Share Target, i18n (a11y has automated axe coverage).
+- **v1:** Short-code + PAKE + SAS · TURN fallback · resumable transfers · multi-file/folder · cross-browser receiver fallbacks · Web Share Target · i18n + a11y pass. — **done except** Web Share Target, i18n (a11y has automated axe coverage).
 - **v2:** parallel channels for throughput · text/clipboard sharing · local history · self-host bundle (signaling + TURN) · third-party security audit. — text sharing and the self-host bundle are **done**.
 
-**Next:** resumable transfers (ACK window + ICE restart) · `EOF` whole-file hash verification · Web Share Target · i18n · §6E tier 3 (OPFS) · Web Workers for crypto/IO · Oxlint type-aware rules.
+**Next:** `EOF` whole-file hash verification · Web Share Target · i18n · §6E tier 3 (OPFS) · Web Workers for crypto/IO · Oxlint type-aware rules.
 
 ---
 

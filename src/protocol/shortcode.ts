@@ -78,9 +78,13 @@ export interface ShortCodeParts {
   password: string
 }
 
-/** Generate a fresh code: 3-digit nameplate + two words, e.g. `742-otter-anvil`. */
-export function generateShortCode(): string {
-  const nameplate = 100 + randomInt(900) // 100–999
+/**
+ * Generate a fresh code: nameplate + two words, e.g. `742-otter-anvil`. Three
+ * digits are easiest to say; ask for more when the short ones are taken.
+ */
+export function generateShortCode(digits = 3): string {
+  const lowest = 10 ** (digits - 1)
+  const nameplate = lowest + randomInt(9 * lowest) // 3 digits: 100–999
   return `${nameplate}${DASH}${randomWord()}${DASH}${randomWord()}`
 }
 

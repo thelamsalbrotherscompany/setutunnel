@@ -18,6 +18,8 @@ import { asBufferSource } from '../crypto/bytes'
  */
 
 const DATA_CHANNEL_LABEL = 'setu'
+/** How long one ICE restart may take to connect before it counts as failed. */
+const RECONNECT_TIMEOUT_MS = 15_000
 
 /** Public STUN by default; override for self-hosted STUN/TURN (short-lived creds). */
 export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
@@ -26,9 +28,11 @@ export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
 
 export interface WebRtcConnectorOptions {
   iceServers?: RTCIceServer[]
-  /** Called once if the peer connection fails (peer gone / network dropped), so
-   *  a stuck transfer can be surfaced instead of hanging on backpressure. */
-  onDisconnect?: () => void
+  /**
+   * Every connection-state change. 'disconnected' / 'failed' mean the *network*
+   * dropped; a peer that hangs up closes the DataChannel instead, at once.
+   */
+  onStateChange?: (state: RTCPeerConnectionState) => void
 }
 
 function wrapChannel(dc: RTCDataChannel): DuplexChannel {
@@ -94,16 +98,20 @@ function waitForOpen(dc: RTCDataChannel): Promise<DuplexChannel> {
   })
 }
 
-function waitForIceGathering(pc: RTCPeerConnection): Promise<void> {
-  if (pc.iceGatheringState === 'complete') return Promise.resolve()
+/**
+ * Resolves when the *next* ICE gathering finishes; call before
+ * `setLocalDescription`. Don't check `iceGatheringState` instead: right after an
+ * ICE restart it still reads 'complete' from last time, and the SDP would go out
+ * with no candidates in it.
+ */
+function nextIceGathering(pc: RTCPeerConnection): Promise<void> {
   return new Promise((resolve) => {
-    const check = () => {
-      if (pc.iceGatheringState === 'complete') {
-        pc.removeEventListener('icegatheringstatechange', check)
-        resolve()
-      }
+    const onCandidate = (event: RTCPeerConnectionIceEvent) => {
+      if (event.candidate) return // null marks the end
+      pc.removeEventListener('icecandidate', onCandidate)
+      resolve()
     }
-    pc.addEventListener('icegatheringstatechange', check)
+    pc.addEventListener('icecandidate', onCandidate)
   })
 }
 
@@ -121,18 +129,9 @@ export function createWebRtcConnector(
     iceServers: options.iceServers ?? DEFAULT_ICE_SERVERS,
   })
 
-  const onDisconnect = options.onDisconnect
-  if (onDisconnect) {
-    let notified = false
-    pc.addEventListener('connectionstatechange', () => {
-      // 'failed' is terminal (ICE gave up); 'disconnected' can recover, so we
-      // don't fire on it. Notify at most once.
-      if (pc.connectionState === 'failed' && !notified) {
-        notified = true
-        onDisconnect()
-      }
-    })
-  }
+  pc.addEventListener('connectionstatechange', () =>
+    options.onStateChange?.(pc.connectionState),
+  )
 
   const channel: Promise<DuplexChannel> =
     role === 'A'
@@ -144,15 +143,19 @@ export function createWebRtcConnector(
         })
 
   return {
-    async offer() {
-      await pc.setLocalDescription(await pc.createOffer())
-      await waitForIceGathering(pc)
+    async offer(restart = false) {
+      const gathered = nextIceGathering(pc)
+      await pc.setLocalDescription(
+        await pc.createOffer({ iceRestart: restart }),
+      )
+      await gathered
       return { type: 'offer', sdp: localSdp(pc) }
     },
     async answer(remote: SessionDescription) {
       await pc.setRemoteDescription({ type: 'offer', sdp: remote.sdp })
+      const gathered = nextIceGathering(pc)
       await pc.setLocalDescription(await pc.createAnswer())
-      await waitForIceGathering(pc)
+      await gathered
       return { type: 'answer', sdp: localSdp(pc) }
     },
     async accept(remote: SessionDescription) {
@@ -160,6 +163,27 @@ export function createWebRtcConnector(
     },
     channel() {
       return channel
+    },
+    connected() {
+      if (pc.connectionState === 'connected') return Promise.resolve()
+      return new Promise((resolve, reject) => {
+        const settle = (finish: () => void) => {
+          clearTimeout(timer)
+          pc.removeEventListener('connectionstatechange', check)
+          finish()
+        }
+        const check = () => {
+          if (pc.connectionState === 'connected') settle(resolve)
+          else if (pc.connectionState === 'failed') {
+            settle(() => reject(new Error('webrtc: could not reconnect')))
+          }
+        }
+        const timer = setTimeout(
+          () => settle(() => reject(new Error('webrtc: reconnect timed out'))),
+          RECONNECT_TIMEOUT_MS,
+        )
+        pc.addEventListener('connectionstatechange', check)
+      })
     },
     close() {
       pc.close()
