@@ -1,0 +1,4 @@
+# Pairing links and downloads are private, one-off and useless to a crawler.
+User-agent: *
+Disallow: /r/
+Disallow: /dl/

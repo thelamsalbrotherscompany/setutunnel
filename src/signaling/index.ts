@@ -8,6 +8,12 @@
 // Browser-only (uses the DOM `WebSocket`); the Bun server imports protocol/rooms
 // directly and never pulls this in.
 export { SignalingClient, type SignalingHandlers } from './client'
+export {
+  AbuseGuard,
+  clientKey,
+  forwardedAddress,
+  type SocketGuard,
+} from './limits'
 export { corsHeaders, originAllowed, originBlocked } from './origin'
 export {
   type ClientMessage,

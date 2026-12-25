@@ -48,6 +48,11 @@ PORT=8787 bun signaling/server.ts
 
 Put TLS in front so browsers reach it at `wss://your-domain` (Caddy makes this a
 one-liner: `your-domain { reverse_proxy localhost:8787 }` gets automatic HTTPS).
+**Behind any reverse proxy, also set `TRUST_PROXY=1`** on the relay. Its bot limits
+work per visitor address, and without this every visitor looks like the proxy, so
+only the global caps apply. Don't set it if the relay is directly on the internet:
+clients could then fake their address. See "Bots and abuse" below.
+
 Health check: `GET /health` → `ok`. This runs on any VPS, Fly.io, Railway, Render,
 a home server, or a Raspberry Pi.
 
@@ -101,6 +106,23 @@ Bun isn't auto-detected from `bun.lock`).
 
 Optional: lock the Worker to your origin(s) with `ALLOWED_ORIGINS` (uncomment
 `[vars]` in `wrangler.toml`) so third parties can't use your relay.
+
+---
+
+## Bots and abuse
+
+The app is static files, so bots reading it cost next to nothing. The relay has
+built-in per-visitor limits ([src/signaling/limits.ts](src/signaling/limits.ts)) on
+sockets, room attempts (which is how someone would guess short codes) and TURN
+credentials. There is no CAPTCHA and nothing goes to a third party; addresses are
+held in memory only. For a public deployment, also:
+
+- Set `ALLOWED_ORIGINS`, so other websites can't use your relay.
+- Self-hosting behind a proxy: set `TRUST_PROXY=1` (above).
+- Using TURN: set a bandwidth quota in coturn (`user-quota`, `total-quota`,
+  `max-bps`) or with your provider. It's the only part that costs real money.
+- Large botnets need network-level protection in front, such as Cloudflare or your
+  host's DDoS filtering. Per-visitor limits can't stop thousands of addresses.
 
 ---
 

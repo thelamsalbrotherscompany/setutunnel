@@ -22,6 +22,9 @@ services:
       # TURN_TTL: "86400"
       # Optional — restrict who may open a room / fetch TURN creds (CORS + WS).
       # ALLOWED_ORIGINS: "https://your-app-domain"
+      # Set this when a reverse proxy (Caddy, nginx, …) is in front, so the bot
+      # limits see real visitor addresses. Leave it out otherwise.
+      # TRUST_PROXY: "1"
     restart: unless-stopped
 
   # Optional self-hosted TURN (NAT relay) — the vendor-neutral alternative to a

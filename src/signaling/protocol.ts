@@ -20,7 +20,19 @@ export type ClientMessage =
   | { type: 'leave' }
 
 export type SignalingErrorCode =
-  'room-exists' | 'room-not-found' | 'room-full' | 'not-in-room' | 'bad-message'
+  | 'room-exists'
+  | 'room-not-found'
+  | 'room-full'
+  | 'not-in-room'
+  | 'bad-message'
+  | 'rate-limited'
+
+/** Sent just before the server hangs up on a client over its budget. */
+export const RATE_LIMITED: ServerMessage = {
+  type: 'error',
+  code: 'rate-limited',
+  message: 'too many attempts — wait a minute, then try again',
+}
 
 /** A signaling error with its code kept, so callers can react to a specific one. */
 export class SignalingError extends Error {

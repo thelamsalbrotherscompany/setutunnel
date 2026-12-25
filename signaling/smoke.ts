@@ -103,8 +103,34 @@ const turn = await fetch(`http://localhost:${server.port}/turn`, {
 })
 assert(turn.status === 403, 'foreign origin is refused TURN credentials')
 
+// Bots: behind a trusted proxy, one address runs out and another is unaffected.
+delete process.env.ALLOWED_ORIGINS
+process.env.TRUST_PROXY = '1'
+async function guess(ip: string, times: number): Promise<number> {
+  let answered = 0
+  while (answered < times) {
+    const ws = new WebSocket(url, { headers: { 'x-forwarded-for': ip } })
+    const last = await new Promise<string>((resolve) => {
+      const join = () => ws.send(JSON.stringify({ type: 'join', roomId: 'x' }))
+      ws.addEventListener('open', join)
+      ws.addEventListener('close', () => resolve('closed'))
+      ws.addEventListener('message', ({ data }) => {
+        const { code } = JSON.parse(String(data)) as { code: string }
+        if (code === 'rate-limited') return resolve(code)
+        if (++answered >= times) return resolve('done')
+        join()
+      })
+    })
+    ws.close()
+    if (last !== 'done') break
+  }
+  return answered
+}
+assert((await guess('203.0.113.7', 500)) === 30, 'a guessing bot is cut off')
+assert((await guess('198.51.100.9', 5)) === 5, 'other people are unaffected')
+
 console.log(
-  'SMOKE OK — signaling create/join/relay/room-full/peer-left/origins',
+  'SMOKE OK — signaling create/join/relay/room-full/peer-left/origins/limits',
 )
 server.stop(true)
 process.exit(0)

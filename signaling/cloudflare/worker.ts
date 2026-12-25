@@ -21,6 +21,7 @@
  *
  * Deploy: `bun run signaling:cf:deploy`. Local dev: `bun run signaling:cf:dev`.
  */
+import { AbuseGuard, clientKey } from '../../src/signaling/limits'
 import {
   corsHeaders,
   originAllowed,
@@ -28,6 +29,7 @@ import {
 } from '../../src/signaling/origin'
 import {
   parseClientMessage,
+  RATE_LIMITED,
   type ServerMessage,
 } from '../../src/signaling/protocol'
 import { RoomManager, type SignalingPeer } from '../../src/signaling/rooms'
@@ -59,22 +61,31 @@ const GC_INTERVAL_MS = 60_000
  */
 export class SignalingRoom {
   private readonly manager = new RoomManager()
+  private readonly abuse = new AbuseGuard()
   private readonly peers = new Set<WebSocket>()
   private readonly state: DurableObjectState
+  private readonly env: Env
   private nextId = 1
 
-  constructor(state: DurableObjectState) {
+  constructor(state: DurableObjectState, env: Env) {
     this.state = state
+    this.env = env
   }
 
   async fetch(request: Request): Promise<Response> {
+    // Set by Cloudflare itself; a client can't forge it.
+    const client = clientKey(request.headers.get('CF-Connecting-IP'))
+    if (new URL(request.url).pathname === '/turn') {
+      return this.turn(request, client)
+    }
     if ((request.headers.get('Upgrade') ?? '').toLowerCase() !== 'websocket') {
       return new Response('expected a websocket upgrade', { status: 426 })
     }
 
     const pair = new WebSocketPair()
-    const client = pair[0]
     const server = pair[1]
+    const guard = this.abuse.admit(client, () => server.close())
+    if (!guard) return new Response('too many requests', { status: 429 })
     server.accept()
     this.peers.add(server)
 
@@ -95,6 +106,12 @@ export class SignalingRoom {
           ? event.data
           : new TextDecoder().decode(event.data as ArrayBuffer)
       const parsed = parseClientMessage(text)
+      if (!guard.allow(parsed)) {
+        peer.send(RATE_LIMITED)
+        drop()
+        server.close()
+        return
+      }
       if (!parsed) {
         peer.send({
           type: 'error',
@@ -107,6 +124,7 @@ export class SignalingRoom {
     })
 
     const drop = () => {
+      guard.closed()
       this.manager.disconnect(peer.id)
       this.peers.delete(server)
     }
@@ -114,12 +132,42 @@ export class SignalingRoom {
     server.addEventListener('error', drop)
 
     await this.ensureGcScheduled()
-    return new Response(null, { status: 101, webSocket: client })
+    return new Response(null, { status: 101, webSocket: pair[0] })
+  }
+
+  /**
+   * Ephemeral TURN credentials (§5) — enabled only when TURN_URLS + the
+   * TURN_SECRET Wrangler secret are set. See src/signaling/turn.ts.
+   */
+  private async turn(
+    request: Request,
+    client: string | null,
+  ): Promise<Response> {
+    const { env } = this
+    const headers = corsHeaders(
+      request.headers.get('Origin'),
+      env.ALLOWED_ORIGINS,
+    )
+    if (!this.abuse.allowTurn(client)) {
+      return new Response('too many requests', { status: 429, headers })
+    }
+    const payload = await buildTurnPayload(
+      {
+        urls: env.TURN_URLS,
+        secret: env.TURN_SECRET,
+        ttlSeconds: env.TURN_TTL ? Number(env.TURN_TTL) : undefined,
+      },
+      Date.now() / 1000,
+    )
+    return payload
+      ? Response.json(payload, { headers })
+      : new Response('turn not configured', { status: 404, headers })
   }
 
   /** Backstop GC for rooms created but never joined (§3 TTL). */
   async alarm(): Promise<void> {
     this.manager.gc()
+    this.abuse.sweep()
     if (this.peers.size > 0) {
       await this.state.storage.setAlarm(Date.now() + GC_INTERVAL_MS)
     }
@@ -140,37 +188,22 @@ export default {
       return new Response('ok', { headers: { 'content-type': 'text/plain' } })
     }
 
-    // Ephemeral TURN credentials (§5) — enabled only when TURN_URLS + the
-    // TURN_SECRET Wrangler secret are set. See src/signaling/turn.ts.
+    const origin = request.headers.get('Origin')
+    // The one coordinator also hands out TURN credentials: rate limits need a
+    // single place to count, and Workers isolates don't share memory.
+    const coordinator = () => env.ROOMS.get(env.ROOMS.idFromName('global'))
     if (url.pathname === '/turn') {
-      const origin = request.headers.get('Origin')
       if (originBlocked(origin, env.ALLOWED_ORIGINS)) {
         return new Response('origin not allowed', { status: 403 })
       }
-      const cors = corsHeaders(origin, env.ALLOWED_ORIGINS)
-      const payload = await buildTurnPayload(
-        {
-          urls: env.TURN_URLS,
-          secret: env.TURN_SECRET,
-          ttlSeconds: env.TURN_TTL ? Number(env.TURN_TTL) : undefined,
-        },
-        Date.now() / 1000,
-      )
-      if (!payload) {
-        return new Response('turn not configured', {
-          status: 404,
-          headers: cors,
-        })
-      }
-      return Response.json(payload, { headers: cors })
+      return coordinator().fetch(request)
     }
 
     if ((request.headers.get('Upgrade') ?? '').toLowerCase() === 'websocket') {
-      if (!originAllowed(request.headers.get('Origin'), env.ALLOWED_ORIGINS)) {
+      if (!originAllowed(origin, env.ALLOWED_ORIGINS)) {
         return new Response('origin not allowed', { status: 403 })
       }
-      const stub = env.ROOMS.get(env.ROOMS.idFromName('global'))
-      return stub.fetch(request)
+      return coordinator().fetch(request)
     }
 
     return new Response('setutunnel signaling — websocket upgrade required', {
