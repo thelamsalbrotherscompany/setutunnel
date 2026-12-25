@@ -1,15 +1,17 @@
 import babel from '@rolldown/plugin-babel'
 import react, { reactCompilerPreset } from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
-import { defineConfig } from 'vite'
+import { defineConfig, loadEnv } from 'vite'
 import { VitePWA } from 'vite-plugin-pwa'
+import { csp } from './scripts/csp-plugin.ts'
 
 // https://vite.dev/config/
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   plugins: [
     react(),
     babel({ presets: [reactCompilerPreset()] }),
     tailwindcss(),
+    csp(loadEnv(mode, process.cwd(), 'VITE_')),
     VitePWA({
       registerType: 'autoUpdate',
       injectRegister: 'auto',
@@ -44,4 +46,4 @@ export default defineConfig({
       devOptions: { enabled: false },
     }),
   ],
-})
+}))

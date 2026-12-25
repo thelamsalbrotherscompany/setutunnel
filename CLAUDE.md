@@ -14,6 +14,7 @@ Use **Bun**, never npm/pnpm (`bun.lock` is the lockfile).
   - One file: `bun run test:run src/crypto/aead.test.ts`. One test: add `-t "<name>"`.
 - `bun run test:e2e` — Playwright (Chromium only, `workers: 1`). Needs Chromium once: `bunx playwright install chromium`. Auto-starts Vite (`:5173`) + Bun signaling (`:8787`) but **reuses** anything already listening on those ports — a stale dev server gets tested instead of your code.
   - One spec / test: `bun run test:e2e e2e/ui.spec.ts -g "short code"`.
+- `bun run test:e2e:prod` — the same specs (plus `csp.spec.ts`) against the **production build** on `:4173`: minified, with the CSP and Workbox. Run it after touching the build, the CSP, or a service worker. Builds to `node_modules/.tmp/`, never `dist/`.
 - `bun run lint` — Oxlint (`.oxlintrc.json`; plugins `react`/`typescript`/`oxc`; type-aware rules off).
 - `bun run format` — Biome `check --write` = format **and** import/export sorting. Biome's linter is disabled; Oxlint is the linter. `format:check` verifies without writing.
 - `bun run signaling:smoke` / `bun run signaling:client-smoke` — headless Bun checks of the relay server and of the real `SignalingClient` against it.
@@ -72,8 +73,8 @@ Crypto      src/crypto/ — Module A: X25519, HKDF schedule, AEAD, SAS, SPAKE2, 
 Signaling   src/signaling/ — protocol (parseClientMessage) · rooms (RoomManager) · turn · client (browser)
 ```
 
-- **Pure vs browser-only.** `crypto`, `protocol`, `connection`, `transport` (except `webrtc.ts`), and `signaling/{protocol,rooms,turn}` are IO- and DOM-free; they depend on abstractions (`PeerConnector`, `SignalingChannel`, `DataChannelLike`), which is what lets Vitest cover the whole handshake + transfer headlessly with fakes and real crypto (`orchestrator.test.ts`, `loopback.test.ts`, `link.test.ts`). `transport/webrtc.ts`, `signaling/client.ts`, `lib/sw-download.ts`, and the FSA path of `lib/file-sink.ts` are browser-only and verified **only** by Playwright.
-- **One relay core, two runtimes.** `signaling/server.ts` (`Bun.serve`) and `signaling/cloudflare/worker.ts` (Worker + `SignalingRoom` Durable Object, SQLite-backed for the free plan) both import `src/signaling/{protocol,rooms,turn}` — keep those files free of DOM, Bun, and Workers APIs. The Worker uses a **single coordinator DO** (`idFromName('global')`) because the roomId travels inside the `create`/`join` message, not the URL; per-room sharding would need roomId-in-URL routing. The relay routes opaque blobs only (zero-knowledge).
+- **Pure vs browser-only.** `crypto`, `protocol`, `connection`, `transport` (except `webrtc.ts`), and `signaling/{protocol,rooms,turn,origin}` are IO- and DOM-free; they depend on abstractions (`PeerConnector`, `SignalingChannel`, `DataChannelLike`), which is what lets Vitest cover the whole handshake + transfer headlessly with fakes and real crypto (`orchestrator.test.ts`, `loopback.test.ts`, `link.test.ts`). `transport/webrtc.ts`, `signaling/client.ts`, `lib/sw-download.ts`, and the FSA path of `lib/file-sink.ts` are browser-only and verified **only** by Playwright.
+- **One relay core, two runtimes.** `signaling/server.ts` (`Bun.serve`) and `signaling/cloudflare/worker.ts` (Worker + `SignalingRoom` Durable Object, SQLite-backed for the free plan) both import `src/signaling/{protocol,rooms,turn,origin}` — keep those files free of DOM, Bun, and Workers APIs. The Worker uses a **single coordinator DO** (`idFromName('global')`) because the roomId travels inside the `create`/`join` message, not the URL; per-room sharding would need roomId-in-URL routing. The relay routes opaque blobs only (zero-knowledge).
 - **Receive output ladder (§6E)** in `lib/file-sink.ts` (`streamToDiskAvailable`, `openStreamSink`): tier 1 File System Access (`FsaFileSink`) → tier 2 service-worker stream (`public/dl/sw.js`, its own `/dl/` scope, independent of Workbox; warmed up in `main.tsx` on non-FSA browsers) → tier 4 in-RAM Blob. Streaming applies above `resolveStreamThreshold` (default 256 MiB). One file → direct download; 2+ files or a folder → one zip (`ZipStreamWriter` when streaming — sink-agnostic, fflate store mode; `zipSync` in RAM otherwise). Text snippets are a `text/plain` file with manifest `kind: 'text'`, shown inline instead of downloaded.
 - **E2E layout.** `e2e/transfer.spec.ts` drives `e2e/harness.html` (raw DataChannel, served by Vite under `/e2e/`, excluded from Workbox's `navigateFallback`). `ui.spec.ts` drives the real UI across two browser contexts and byte-verifies downloads. `a11y.spec.ts` runs axe: zero serious/critical WCAG 2.x A/AA violations, `color-contrast` enforced. Chromium launches with `--disable-features=WebRtcHideLocalIpsWithMdns` so two local contexts connect without STUN.
 
@@ -87,6 +88,11 @@ Signaling   src/signaling/ — protocol (parseClientMessage) · rooms (RoomManag
 - **The sender is untrusted:** the receiver re-runs `validateManifest` (caps + `sanitizePath`, fail-closed) on the incoming manifest, checks each file's byte count against it, and rejects a duplicate/late `manifest` (only valid while `connecting`).
 - **Streaming sinks are opened inside the Accept user gesture** (`beginAccept`) — `showSaveFilePicker` requires one. Zip entry boundaries (`advanceStreamedZip`: synchronous `endFile`→`startFile`) depend on the serialized receiver. Any failure `abort()`s the sink so no partial output is left.
 - **Consent is enforced in the controller, not just the UI (§4.7):** any data frame arriving before our `accept` goes out (or after a decline) fails closed (`assertConsent`). Without it a modified sender could stream right after its manifest and have the file saved unprompted.
+- **Byte counts are enforced as chunks arrive** (`consumeChunk`), not just at `isFinal` — a hostile sender may never send one and would fill RAM or disk.
+- **"Sent!" waits for `link.drained()`:** `sendFile` resolves with up to 8 MiB still buffered, so completing earlier invites the user to close the tab on a truncated file.
+- **After any await in `beginAccept`, re-check the phase:** the peer can drop while the save picker is open, and teardown never sees a sink that opens later.
+- **`sanitizePath` strips bidi/zero-width characters** (they disguise `.exe` as `.pdf`) but must keep ZWJ/ZWNJ, which Indic scripts and emoji need.
+- **The CSP is injected at build time** (`scripts/csp-plugin.ts`): inline scripts in `index.html` are hashed automatically, but a new external origin, inline `<style>` or `eval` breaks **only in production** — run `test:e2e:prod`. `connect-src` narrows to `VITE_SIGNALING_URL` / `VITE_TURN_ENDPOINT` when they're set.
 - **Decline flushes before closing:** `close()` drops in-flight frames, so `decline()` sends `reject`, waits briefly, *then* tears down — otherwise the sender sits on "consent" until ICE gives up.
 - **Every handshake wait races signaling loss** (`signalingLoss` in `orchestrator.ts`): peer left (e.g. a mistyped code), room expired, socket dropped. Never await the peer bare — the sender would hang on "waiting" forever.
 - **One room per signaling peer:** `RoomManager` rejects a second `create`/`join`; otherwise the earlier room is orphaned, and permanently if the peer had joined it itself.
@@ -111,7 +117,7 @@ Client — `VITE_*` vars are **inlined at build time** (rebuild after changing; 
 | `VITE_STREAM_THRESHOLD_BYTES` | Stream-to-disk threshold (runtime override: `localStorage['setu:streamThreshold']`). |
 | `VITE_GITHUB_URL` | Repo link in the help dialog. |
 
-Signaling servers (both runtimes): `ALLOWED_ORIGINS` (optional origin allowlist); `TURN_URLS` + `TURN_SECRET` (+ optional `TURN_TTL`) enable `GET /turn`, which mints coturn REST-API credentials (`src/signaling/turn.ts`) and 404s when unconfigured; `PORT` (Bun only, default 8787). Self-host: `signaling/Dockerfile` + root `docker-compose.yml` (`--profile turn` adds coturn from `infra/coturn/turnserver.conf`). The Worker's config is `signaling/cloudflare/wrangler.toml`; `public/_redirects` is the Pages SPA fallback for pairing deep links.
+Signaling servers (both runtimes): `ALLOWED_ORIGINS` (optional origin allowlist for sockets **and** `/turn`, shared by both runtimes in `src/signaling/origin.ts`); `TURN_URLS` + `TURN_SECRET` (+ optional `TURN_TTL`) enable `GET /turn`, which mints coturn REST-API credentials (`src/signaling/turn.ts`) and 404s when unconfigured; `PORT` (Bun only, default 8787). Self-host: `signaling/Dockerfile` + root `docker-compose.yml` (`--profile turn` adds coturn from `infra/coturn/turnserver.conf`). The Worker's config is `signaling/cloudflare/wrangler.toml`; `public/_redirects` is the Pages SPA fallback for pairing deep links.
 
 ### Not built yet (the spec below describes these — don't assume they exist)
 
@@ -279,7 +285,7 @@ Target: heavy crypto/IO runs **off the main thread** in **Web Workers** so the U
 - **Accessibility:** WCAG 2.1 AA — keyboard, screen-reader labels, contrast, reduced-motion (respect `prefers-reduced-motion` in `motion`; `MotionConfig reducedMotion="user"` is set).
 - **i18n:** all copy externalized; RTL-ready.
 - **Privacy:** no analytics by default; if ever added — self-hosted, anonymous, opt-in.
-- **Security posture:** strict CSP, Trusted Types, SRI, no inline secrets; `bun audit` gate in CI.
+- **Security posture:** strict CSP, Trusted Types, SRI, no inline secrets; `bun audit` gate in CI. *(CSP and the audit gate are in place; Trusted Types and SRI aren't yet.)*
 
 ---
 

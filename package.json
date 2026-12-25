@@ -19,6 +19,7 @@
     "signaling:cf:deploy": "wrangler deploy --config signaling/cloudflare/wrangler.toml",
     "pages:deploy": "wrangler pages deploy dist --project-name setutunnel",
     "test:e2e": "playwright test",
+    "test:e2e:prod": "vite build --outDir node_modules/.tmp/e2e-dist --emptyOutDir && E2E_PROD=1 playwright test",
     "preview": "vite preview"
   },
   "dependencies": {

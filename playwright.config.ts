@@ -6,16 +6,24 @@ import { defineConfig } from '@playwright/test'
  * server and the Bun signaling server, then drives two Chromium pages through a
  * real encrypted transfer. The mDNS flag exposes loopback ICE candidates so two
  * contexts on the same machine can connect without external STUN.
+ *
+ * `E2E_PROD=1` (`bun run test:e2e:prod`) tests the real build instead: minified,
+ * with the CSP and the Workbox service worker, neither of which exists in dev.
  */
+const prod = process.env.E2E_PROD === '1'
+const appPort = prod ? 4173 : 5173
+
 export default defineConfig({
   testDir: './e2e',
   testMatch: '**/*.spec.ts',
+  // The raw-channel harness page is dev-only; the CSP is build-only.
+  testIgnore: prod ? '**/transfer.spec.ts' : '**/csp.spec.ts',
   timeout: 60_000,
   fullyParallel: false,
   workers: 1,
   reporter: [['list']],
   use: {
-    baseURL: 'http://localhost:5173',
+    baseURL: `http://localhost:${appPort}`,
   },
   projects: [
     {
@@ -30,8 +38,10 @@ export default defineConfig({
   ],
   webServer: [
     {
-      command: 'bunx vite --port 5173 --strictPort',
-      url: 'http://localhost:5173',
+      command: prod
+        ? `bunx vite preview --outDir node_modules/.tmp/e2e-dist --port ${appPort} --strictPort`
+        : `bunx vite --port ${appPort} --strictPort`,
+      url: `http://localhost:${appPort}`,
       reuseExistingServer: true,
       timeout: 60_000,
     },
