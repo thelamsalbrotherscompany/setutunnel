@@ -40,7 +40,7 @@ export default defineConfig(({ mode }) => ({
       workbox: {
         globPatterns: ['**/*.{js,css,html,svg,png,woff2}'],
         navigateFallback: 'index.html',
-        navigateFallbackDenylist: [/^\/e2e\//],
+        navigateFallbackDenylist: [/^\/e2e\//, /^\/health$/],
       },
       // Keep the service worker out of the dev server (and the Playwright run).
       devOptions: { enabled: false },

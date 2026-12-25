@@ -1,0 +1,25 @@
+# The whole of SetuTunnel as ONE Cloudflare Worker: the built app as static
+# assets, plus the signaling relay on /ws. Connect the repo to Cloudflare, or:
+#   bun run deploy
+# To host only the relay, use signaling/cloudflare/wrangler.toml instead.
+name = "setutunnel"
+main = "signaling/cloudflare/worker.ts"
+compatibility_date = "2025-01-01"
+
+[assets]
+directory = "dist"
+# Pairing links are path routes (/r/<roomId>#<secret>): serve the app shell.
+not_found_handling = "single-page-application"
+# Only these reach the Worker; everything else is a free static request.
+run_worker_first = ["/ws", "/turn", "/health"]
+
+[[durable_objects.bindings]]
+name = "ROOMS"
+class_name = "SignalingRoom"
+
+# SQLite-backed, which is what the free plan supports.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SignalingRoom"]
+
+# ALLOWED_ORIGINS and TURN_SECRET are set as secrets, never here (DEPLOY.md).

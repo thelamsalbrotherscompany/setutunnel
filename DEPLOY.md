@@ -2,8 +2,8 @@
 
 SetuTunnel is **peer-to-peer + zero-knowledge**: the file bytes flow *directly
 between the two devices* and never touch your infrastructure. So hosting is
-deliberately **light and vendor-neutral** — you stand up two independent pieces,
-and each runs on whatever you like:
+deliberately **light and vendor-neutral**. There are two pieces, the app and the
+signaling relay. Host each on whatever you like, or both together (Recipe B):
 
 | Piece | What it is | Host it on… |
 |---|---|---|
@@ -25,9 +25,10 @@ own Bun relay).
 
 The app reads its signaling URL from the **build-time** env var
 `VITE_SIGNALING_URL` (see [src/lib/config.ts](src/lib/config.ts)); Vite inlines it
-at build. So whichever hosts you choose: **stand up signaling first, grab its
-`wss://…` URL, then build the frontend with `VITE_SIGNALING_URL` set to it.** A
-build without it falls back to the local-dev URL and won't connect in production.
+at build. **Stand up signaling first, grab its `wss://…` URL, then build the
+frontend with `VITE_SIGNALING_URL` set to it.** Without it, the app looks for the
+relay at `/ws` on its own https address. That's exactly where Recipe B puts it, so
+that recipe needs no variable.
 
 TLS matters: an `https://` app can only reach a `wss://` (TLS) signaling URL — a
 plain `ws://` is blocked as mixed content. Managed hosts give you TLS for free;
@@ -68,49 +69,36 @@ Then build and host the static app anywhere:
 
 ## Recipe B — Cloudflare (managed, scales to zero, ~$0)
 
-A zero-cost managed option: the app on **Pages**, signaling on a **Worker +
-Durable Object**. The Worker uses a **SQLite-backed DO** (`new_sqlite_classes`),
-the flavor on the Workers **free plan** — it scales to zero and costs nothing idle.
+One Worker serves both the app and the signaling relay (`/ws`), configured by
+[wrangler.toml](wrangler.toml). It fits the **free plan**: static files are free and
+unlimited, and only pairing uses the daily Worker allowance. No build variables are
+needed, because the app finds the relay on its own address.
 
-### B1 — the signaling Worker
+**From Git (deploys on every push to `main`):** dashboard → *Workers & Pages →
+Create application* → pick the repo, then:
 
-```bash
-bunx wrangler login
-bun run signaling:cf:deploy        # wrangler deploy --config signaling/cloudflare/wrangler.toml
-curl https://setutunnel-signaling.<your-subdomain>.workers.dev/health   # -> ok
-```
+| Setting | Value |
+|---|---|
+| Project name | `setutunnel` (must match `name` in `wrangler.toml`) |
+| Build command | `bun run build` |
+| Deploy command | `bunx wrangler deploy` |
+| Preview builds | off |
 
-Your signaling URL is `wss://setutunnel-signaling.<your-subdomain>.workers.dev`.
-Local dev without deploying: `bun run signaling:cf:dev` (workerd on :8788).
+**From your computer:** `bunx wrangler login`, then `bun run deploy`.
 
-### B2 — the app on Pages
+Then, in the Worker's **Settings**:
 
-**Direct upload** (no Git):
+1. **Domains & Routes → Add → Custom Domain:** your domain. Check that
+   `https://your-domain.example/health` says `ok`.
+2. **Variables and Secrets → Add**, type **Secret**: `ALLOWED_ORIGINS` =
+   `https://your-domain.example` (no trailing slash; separate several with commas),
+   so third parties can't use your relay. Use a secret, not plain text: a deploy
+   removes plain-text variables that aren't in `wrangler.toml`.
 
-```bash
-# PowerShell:
-$env:VITE_SIGNALING_URL="wss://setutunnel-signaling.<your-subdomain>.workers.dev"; bun run build
-bun run pages:deploy               # creates the "setutunnel" project → https://setutunnel.pages.dev
-```
-
-**Git-connected** (auto-build on push): dashboard → *Workers & Pages → Create →
-Pages → Connect to Git*, then Framework **Vite**, build **`bun run build`**, output
-**`dist`**, env **`VITE_SIGNALING_URL`** = your `wss://…` URL (add `BUN_VERSION` if
-Bun isn't auto-detected from `bun.lock`).
-
-> **Pages ≠ Worker.** Connecting the repo to Pages builds only the *frontend*. The
-> signaling Worker is a **separate** deploy (`bun run signaling:cf:deploy`, once —
-> it rarely changes). To also deploy it from Git, connect the repo a second time
-> as a **Worker** (Workers Builds, root `signaling/cloudflare`) or add a GitHub
-> Action with [`cloudflare/wrangler-action`](https://github.com/cloudflare/wrangler-action).
-
-Recommended: lock the Worker to your site so third parties can't use your relay.
-Storing it as a secret keeps it across deploys and leaves local dev open:
-
-```bash
-bunx wrangler secret put ALLOWED_ORIGINS --config signaling/cloudflare/wrangler.toml
-# paste e.g. https://your-domain.example (no trailing slash; separate several with commas)
-```
+**Only the relay on Cloudflare,** with the app hosted elsewhere:
+`bun run signaling:cf:deploy`, then build the app with `VITE_SIGNALING_URL` set to
+the `wss://…workers.dev` address it prints. Local dev: `bun run signaling:cf:dev`
+(workerd on :8788).
 
 ---
 
@@ -199,8 +187,9 @@ VITE_ICE_SERVERS='[{"urls":"stun:stun.l.google.com:19302"},{"urls":["turn:turn.y
 The app is a single-page PWA and its pairing links are **path routes**
 (`/r/<roomId>#<secret>`), so every deep link must fall back to `index.html`:
 
-- **Cloudflare Pages / Netlify:** [`public/_redirects`](public/_redirects) →
-  `/* /index.html 200` (already included; both read this file).
+- **Cloudflare:** already handled, by `wrangler.toml` (Workers) or by default (Pages).
+- **Netlify:** a `public/_redirects` file containing `/* /index.html 200`. Don't commit
+  it if you also deploy to Cloudflare Workers, where it would catch every file.
 - **Vercel:** a `vercel.json` with a catch-all rewrite to `/index.html`.
 - **nginx:** `try_files $uri /index.html;`
 - **Caddy:** `try_files {path} /index.html`

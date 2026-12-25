@@ -3,6 +3,7 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
+  "packageManager": "bun@1.5.0",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
@@ -17,7 +18,7 @@
     "signaling:client-smoke": "bun signaling/client-smoke.ts",
     "signaling:cf:dev": "wrangler dev --config signaling/cloudflare/wrangler.toml",
     "signaling:cf:deploy": "wrangler deploy --config signaling/cloudflare/wrangler.toml",
-    "pages:deploy": "wrangler pages deploy dist --project-name setutunnel",
+    "deploy": "bun run build && wrangler deploy",
     "test:e2e": "playwright test",
     "test:e2e:prod": "vite build --outDir node_modules/.tmp/e2e-dist --emptyOutDir && E2E_PROD=1 playwright test",
     "preview": "vite preview"

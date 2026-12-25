@@ -18,7 +18,7 @@ Use **Bun**, never npm/pnpm (`bun.lock` is the lockfile).
 - `bun run lint` — Oxlint (`.oxlintrc.json`; plugins `react`/`typescript`/`oxc`; type-aware rules off).
 - `bun run format` — Biome `check --write` = format **and** import/export sorting. Biome's linter is disabled; Oxlint is the linter. `format:check` verifies without writing.
 - `bun run signaling:smoke` / `bun run signaling:client-smoke` — headless Bun checks of the relay server and of the real `SignalingClient` against it.
-- `bun run signaling:cf:dev` — the Cloudflare Worker signaling in local `workerd` (`:8788`). Needs **Node on `PATH`** (`bun run` then uses it): Wrangler's dev proxy can't run under Bun and answers every request with a 503. `signaling:cf:deploy` / `pages:deploy` ship it; full recipes in [DEPLOY.md](DEPLOY.md).
+- `bun run signaling:cf:dev` — the Cloudflare Worker signaling in local `workerd` (`:8788`). Needs **Node on `PATH`** (`bun run` then uses it): Wrangler's dev proxy can't run under Bun and answers every request with a 503. `bun run deploy` ships the app **and** relay as one Worker (root `wrangler.toml`, also what a Git-connected Cloudflare build runs); `signaling:cf:deploy` ships only the relay. Full recipes in [DEPLOY.md](DEPLOY.md).
 - `bun scripts/gen-crypto-vectors.ts` — prints the locked crypto known-answer vectors; paste them into the matching `*.test.ts` **only** after an intentional crypto change (§9). `bun scripts/gen-pwa-icons.ts` rasterizes `public/pwa-icon.svg` → PWA/apple icons.
 
 **CI** (`.github/workflows/ci.yml`): `bun audit` (high+) `→ typecheck → lint → format:check → test:run → build`. The E2E job is disabled (`if: false`), so run `bun run test:e2e` locally for anything touching WebRTC, the UI flow, or the file sinks.
@@ -118,13 +118,13 @@ Client — `VITE_*` vars are **inlined at build time** (rebuild after changing; 
 
 | Var | Purpose |
 |---|---|
-| `VITE_SIGNALING_URL` | Signaling WS URL. Default `ws(s)://<page host>:8787` (the local Bun relay). |
+| `VITE_SIGNALING_URL` | Signaling WS URL. Default: `wss://<page host>/ws` on https (the all-in-one Worker), `ws://<page host>:8787` on http (the local Bun relay). |
 | `VITE_ICE_SERVERS` | Full ICE JSON. Otherwise `VITE_STUN_URLS` / `VITE_TURN_URLS` + `VITE_TURN_USERNAME` / `VITE_TURN_CREDENTIAL` (`lib/ice.ts`). Default: public STUN only. |
 | `VITE_TURN_ENDPOINT` | Fetch a fresh ephemeral TURN credential from a signaling server's `/turn` before each connection; fails soft to STUN-only. |
 | `VITE_STREAM_THRESHOLD_BYTES` | Stream-to-disk threshold (runtime override: `localStorage['setu:streamThreshold']`). |
 | `VITE_GITHUB_URL` | Repo link in the help dialog. |
 
-Signaling servers (both runtimes): `ALLOWED_ORIGINS` (optional origin allowlist for sockets **and** `/turn`, shared by both runtimes in `src/signaling/origin.ts`); `TURN_URLS` + `TURN_SECRET` (+ optional `TURN_TTL`) enable `GET /turn`, which mints coturn REST-API credentials (`src/signaling/turn.ts`) and 404s when unconfigured; `PORT` (Bun only, default 8787); `TRUST_PROXY=1` (Bun only) reads the client address from the last `X-Forwarded-For` entry. Self-host: `signaling/Dockerfile` + root `docker-compose.yml` (`--profile turn` adds coturn from `infra/coturn/turnserver.conf`). The Worker's config is `signaling/cloudflare/wrangler.toml`; `public/_redirects` is the Pages SPA fallback for pairing deep links.
+Signaling servers (both runtimes): `ALLOWED_ORIGINS` (optional origin allowlist for sockets **and** `/turn`, shared by both runtimes in `src/signaling/origin.ts`); `TURN_URLS` + `TURN_SECRET` (+ optional `TURN_TTL`) enable `GET /turn`, which mints coturn REST-API credentials (`src/signaling/turn.ts`) and 404s when unconfigured; `PORT` (Bun only, default 8787); `TRUST_PROXY=1` (Bun only) reads the client address from the last `X-Forwarded-For` entry. Self-host: `signaling/Dockerfile` + root `docker-compose.yml` (`--profile turn` adds coturn from `infra/coturn/turnserver.conf`). The Worker has two configs sharing one `worker.ts`: root `wrangler.toml` (app + relay; only `run_worker_first` paths reach the Worker, so a new server route must be added there) and `signaling/cloudflare/wrangler.toml` (relay only). **Don't add a catch-all `public/_redirects`:** Workers applies it before static files.
 
 ### Not built yet (the spec below describes these — don't assume they exist)
 

@@ -1,8 +1,11 @@
-// Signaling server URL. Defaults to the local self-host server on :8787
-// (matches `bun run dev:signaling`); override with VITE_SIGNALING_URL.
-// Uses wss:// on an https page so it isn't blocked as mixed content.
+// Signaling server URL; override with VITE_SIGNALING_URL. By default an https
+// page uses /ws on its own host (the all-in-one Cloudflare deploy, or a reverse
+// proxy), and an http page uses the local relay (`bun run dev:signaling`).
 const envUrl = import.meta.env.VITE_SIGNALING_URL as string | undefined
-const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws'
+const { protocol, host, hostname } = window.location
 
 export const SIGNALING_URL =
-  envUrl || `${scheme}://${window.location.hostname || 'localhost'}:8787`
+  envUrl ||
+  (protocol === 'https:'
+    ? `wss://${host}/ws`
+    : `ws://${hostname || 'localhost'}:8787`)

@@ -19,7 +19,8 @@
  * Durable Object, which is the flavor available on the Workers **free plan**.
  * It scales to zero and costs ~nothing at idle.
  *
- * Deploy: `bun run signaling:cf:deploy`. Local dev: `bun run signaling:cf:dev`.
+ * Deploy: `bun run deploy` (with the app, root wrangler.toml) or
+ * `bun run signaling:cf:deploy` (relay only). Local dev: `bun run signaling:cf:dev`.
  */
 import { AbuseGuard, clientKey } from '../../src/signaling/limits'
 import {

@@ -1,4 +1,5 @@
-# Cloudflare Workers config for the SetuTunnel primary signaling plane.
+# Relay-only Worker, for hosting the app elsewhere. The root wrangler.toml deploys
+# the app and relay together.
 # Deploy:  bun run signaling:cf:deploy   (runs `wrangler deploy` with this config)
 # Local:   bun run signaling:cf:dev       (runs `wrangler dev`)
 #

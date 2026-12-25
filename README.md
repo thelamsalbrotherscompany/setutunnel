@@ -101,8 +101,8 @@ WebSocket signaling relay you can run anywhere. Two reference recipes in
 - **Self-host** — `docker compose up -d` runs the relay on any box (VPS, Fly,
   Railway, a home server, a Pi); serve `dist/` on any static host. No account
   needed.
-- **Cloudflare (~$0)** — the app on Pages + a scales-to-zero Worker + Durable
-  Object for signaling.
+- **Cloudflare (~$0)** — connect the repo and one scales-to-zero Worker serves both
+  the app and signaling.
 
 The client points at any signaling URL (`VITE_SIGNALING_URL`) and any STUN/TURN
 (`VITE_ICE_SERVERS`), so nothing locks you to a provider. **TURN** (NAT relay for
@@ -113,7 +113,7 @@ symmetric-NAT peers) is bring-your-own — self-host coturn or use any provider;
 
 Bun · Vite · React 19 (+ React Compiler) · TypeScript (strict) · Tailwind v4 ·
 WebRTC · Web Crypto + [`@noble`](https://github.com/paulmillr/noble-curves)
-curves/hashes · Vitest · Playwright · Oxlint · Biome · Cloudflare Workers & Pages.
+curves/hashes · Vitest · Playwright · Oxlint · Biome · Cloudflare Workers.
 
 ## Scope & non-goals
 
