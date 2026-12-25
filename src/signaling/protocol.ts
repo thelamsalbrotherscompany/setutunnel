@@ -20,11 +20,7 @@ export type ClientMessage =
   | { type: 'leave' }
 
 export type SignalingErrorCode =
-  | 'room-exists'
-  | 'room-not-found'
-  | 'room-full'
-  | 'not-in-room'
-  | 'bad-message'
+  'room-exists' | 'room-not-found' | 'room-full' | 'not-in-room' | 'bad-message'
 
 export type ServerMessage =
   | { type: 'created'; roomId: string } // to the creator (peer A)
