@@ -518,3 +518,74 @@ test('home renders in both themes and mobile', async ({ page }) => {
     fullPage: true,
   })
 })
+
+/** Declining must reach the sender as "declined", not as a dropped connection. */
+test('declining tells the sender it was declined', async ({ browser }) => {
+  const senderCtx = await browser.newContext()
+  const receiverCtx = await browser.newContext()
+  const sender = await senderCtx.newPage()
+  const receiver = await receiverCtx.newPage()
+
+  await sender.goto('/')
+  await sender.getByTestId('file-input').setInputFiles({
+    name: 'nope.bin',
+    mimeType: 'application/octet-stream',
+    buffer: makePayload(3, 1024),
+  })
+  await sender.getByTestId('send-files').click()
+  const link = await sender
+    .getByTestId('pairing-link')
+    .textContent({ timeout: 15_000 })
+  if (!link) throw new Error('no pairing link appeared')
+
+  await receiver.goto(link)
+  await receiver.getByTestId('decline').click({ timeout: 20_000 })
+
+  await expect(receiver.getByTestId('phase')).toHaveText('declined')
+  await expect(sender.getByTestId('phase')).toHaveText('declined', {
+    timeout: 15_000,
+  })
+
+  await senderCtx.close()
+  await receiverCtx.close()
+})
+
+/** A mistyped code fails closed on BOTH ends; the sender must not wait forever. */
+test('a wrong short code surfaces an error on both devices', async ({
+  browser,
+}) => {
+  const senderCtx = await browser.newContext()
+  const receiverCtx = await browser.newContext()
+  const sender = await senderCtx.newPage()
+  const receiver = await receiverCtx.newPage()
+
+  await sender.goto('/')
+  await sender.getByTestId('pairmode-code').click()
+  await sender.getByTestId('file-input').setInputFiles({
+    name: 'secret.bin',
+    mimeType: 'application/octet-stream',
+    buffer: makePayload(5, 1024),
+  })
+  await sender.getByTestId('send-files').click()
+  const code = (
+    await sender.getByTestId('pairing-code').textContent({ timeout: 15_000 })
+  )?.trim()
+  if (!code) throw new Error('no short code appeared')
+
+  // Right nameplate (so they meet in the same room), wrong password words.
+  const nameplate = code.split('-')[0]
+  await receiver.goto('/')
+  await receiver.getByTestId('go-receive').click()
+  await receiver.getByTestId('code-input').fill(`${nameplate}-wrong-words`)
+  await receiver.getByTestId('code-submit').click()
+
+  await expect(receiver.getByTestId('phase')).toHaveText('error', {
+    timeout: 15_000,
+  })
+  await expect(sender.getByTestId('phase')).toHaveText('error', {
+    timeout: 15_000,
+  })
+
+  await senderCtx.close()
+  await receiverCtx.close()
+})

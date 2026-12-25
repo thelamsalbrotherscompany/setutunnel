@@ -111,4 +111,32 @@ describe('RoomManager', () => {
     expect(m.roomCount()).toBe(1) // 'live' survives, 'stale' collected
     expect(a.last()).toMatchObject({ type: 'error', code: 'room-not-found' })
   })
+
+  it('holds one room per peer, so a disconnect can never orphan one', () => {
+    let clock = 0
+    const m = new RoomManager({ now: () => clock, ttlMs: 1000 })
+    const a = new FakePeer('a')
+    m.handle(a, { type: 'create', roomId: 'r1' })
+
+    // Joining its own room would mark it claimed, exempting it from the TTL GC.
+    m.handle(a, { type: 'join', roomId: 'r1' })
+    expect(a.last()).toMatchObject({ type: 'error', code: 'bad-message' })
+    m.handle(a, { type: 'create', roomId: 'r2' })
+    expect(a.last()).toMatchObject({ type: 'error', code: 'bad-message' })
+    expect(m.roomCount()).toBe(1)
+
+    m.disconnect(a.id)
+    clock = 2000
+    m.gc()
+    expect(m.roomCount()).toBe(0)
+  })
+
+  it('lets a peer open a new room after leaving its old one', () => {
+    const m = new RoomManager()
+    const a = new FakePeer('a')
+    m.handle(a, { type: 'create', roomId: 'r1' })
+    m.handle(a, { type: 'leave' })
+    m.handle(a, { type: 'create', roomId: 'r2' })
+    expect(a.last()).toEqual({ type: 'created', roomId: 'r2' })
+  })
 })

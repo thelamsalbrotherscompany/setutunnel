@@ -37,6 +37,25 @@ function relayQueue(signaling: SignalingChannel): { next(): Promise<string> } {
 }
 
 /**
+ * Rejects if signaling breaks while the handshake still depends on it: the peer
+ * leaves (e.g. it failed closed on a mistyped code), the room expires, or the
+ * socket drops. Raced against every wait for the peer, which would otherwise
+ * never settle. Once the last envelope is in, the peer hanging up is normal (§3)
+ * and nothing awaits this any more.
+ */
+function signalingLoss(signaling: SignalingChannel): Promise<never> {
+  const lost = new Promise<never>((_, reject) => {
+    signaling.onPeerLeft = () =>
+      reject(new Error('the other device left before the connection was made'))
+    signaling.onError = (code, message) =>
+      reject(new Error(`signaling ${code}: ${message}`))
+    signaling.onClose = () => reject(new Error('signaling: connection lost'))
+  })
+  lost.catch(() => {}) // may reject when no one is waiting; that's fine
+  return lost
+}
+
+/**
  * Connection orchestrator (CLAUDE.md §3). Ties the pieces together into one
  * handshake, ending with a ready `TransportLink`:
  *
@@ -109,8 +128,19 @@ async function derivePairingSecret(
 }
 
 export async function connect(options: ConnectOptions): Promise<Connection> {
+  try {
+    return await handshake(options)
+  } catch (error) {
+    options.connector.close() // the caller never got a Connection to close
+    throw error
+  }
+}
+
+async function handshake(options: ConnectOptions): Promise<Connection> {
   const { role, roomId, signaling, connector } = options
-  const relay = relayQueue(signaling) // installs signaling.onRelay
+  const lost = signalingLoss(signaling)
+  const queue = relayQueue(signaling) // installs signaling.onRelay
+  const relay = { next: () => Promise.race([queue.next(), lost]) }
 
   // 1. Establish the room (A creates + waits for B; B joins).
   if (role === 'A') {
@@ -120,7 +150,7 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
     })
     signaling.onPeerJoined = () => deliverJoined()
     await signaling.create(roomId)
-    await peerJoined
+    await Promise.race([peerJoined, lost])
   } else {
     await signaling.join(roomId)
   }

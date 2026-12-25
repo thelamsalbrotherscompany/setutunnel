@@ -41,9 +41,20 @@ export class RoomManager {
   handle(peer: SignalingPeer, message: ClientMessage): void {
     switch (message.type) {
       case 'create':
-        return this.onCreate(peer, message.roomId)
       case 'join':
-        return this.onJoin(peer, message.roomId)
+        // One room per peer: `peerRoom` tracks only the latest, so a second one
+        // would orphan the first — forever, if the peer had joined it itself.
+        if (this.peerRoom.has(peer.id)) {
+          peer.send({
+            type: 'error',
+            code: 'bad-message',
+            message: 'already in a room',
+          })
+          return
+        }
+        return message.type === 'create'
+          ? this.onCreate(peer, message.roomId)
+          : this.onJoin(peer, message.roomId)
       case 'relay':
         return this.onRelay(peer, message.payload)
       case 'leave':

@@ -92,6 +92,12 @@ export function tryParsePairing(): Pairing | null {
   }
 }
 
+/**
+ * How long a declining receiver keeps the connection up so its `reject` frame
+ * can leave the DataChannel's buffer: `close()` discards whatever is in flight.
+ */
+const DECLINE_FLUSH_MS = 1000
+
 type Listener = (snapshot: TransferSnapshot) => void
 
 function noopSink(): ChunkSink {
@@ -127,6 +133,9 @@ export class TransferController {
   private received: Array<{ path: string; type: string; bytes: Uint8Array }> =
     []
   private accepted = false
+  // The consent gate (§4.7): set only as our `accept` goes out, once any disk
+  // sink is open. Data arriving while this is false is refused.
+  private receiving = false
   // Streaming disk-write (§6E, tier 1). When active, decrypted chunks go
   // straight to disk instead of accumulating in `currentParts`: 'file' streams a
   // single file to a FileSystemWritableFileStream; 'zip' streams a multi-file
@@ -183,6 +192,7 @@ export class TransferController {
   }
 
   private fail(error: unknown): void {
+    if (this.snapshot.phase === 'error') return // keep the root cause
     this.patch({
       phase: 'error',
       error: error instanceof Error ? error.message : String(error),
@@ -451,6 +461,7 @@ export class TransferController {
       return
     }
 
+    this.assertConsent()
     if (this.snapshot.phase !== 'transferring') {
       this.patch({ phase: 'transferring' })
     }
@@ -499,8 +510,20 @@ export class TransferController {
     }
   }
 
+  /**
+   * Fail closed on data the user hasn't agreed to receive (§4.7). An honest
+   * sender waits for our `accept`; a hostile one could stream straight after its
+   * manifest, and without this the file would be saved with no consent.
+   */
+  private assertConsent(): void {
+    if (!this.receiving) {
+      throw new Error('the other device sent data before you accepted')
+    }
+  }
+
   /** Route one decrypted chunk: straight to disk when streaming, else buffer. */
-  private consumeChunk(chunk: Uint8Array): Promise<void> {
+  private async consumeChunk(chunk: Uint8Array): Promise<void> {
+    this.assertConsent()
     if (this.streamMode === 'file' && this.fileSink) {
       this.streamedBytes += chunk.length
       return this.fileSink.write(chunk)
@@ -510,7 +533,6 @@ export class TransferController {
       return this.zipWriter.write(chunk)
     }
     this.currentParts.push(chunk.slice())
-    return Promise.resolve()
   }
 
   /** Fail closed if the current file's streamed byte count ≠ the manifest. */
@@ -667,12 +689,28 @@ export class TransferController {
         this.streamedBytes = 0
       }
     }
+    this.receiving = true
     void this.link?.sendControl({ type: 'accept', transferId: this.transferId })
   }
 
   decline(): void {
-    void this.link?.sendControl({ type: 'reject', transferId: this.transferId })
+    if (this.snapshot.phase !== 'consent' || this.accepted) return
     this.patch({ phase: 'declined' })
-    this.teardown()
+    void this.rejectThenClose()
+  }
+
+  /** Let the `reject` reach the sender before the connection goes away. */
+  private async rejectThenClose(): Promise<void> {
+    try {
+      await this.link?.sendControl({
+        type: 'reject',
+        transferId: this.transferId,
+      })
+      await new Promise((resolve) => setTimeout(resolve, DECLINE_FLUSH_MS))
+    } catch {
+      // The sender is already gone — nobody left to tell.
+    } finally {
+      this.teardown()
+    }
   }
 }

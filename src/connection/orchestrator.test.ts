@@ -56,7 +56,7 @@ class PairedChannel implements DuplexChannel {
   bufferedAmount = 0
   bufferedAmountLowThreshold = 0
   peer: PairedChannel | null = null
-  private handler: ((frame: Uint8Array) => void) | null = null
+  handler: ((frame: Uint8Array) => void) | null = null
   send(frame: Uint8Array): void {
     this.peer?.handler?.(frame.slice())
   }
@@ -234,5 +234,45 @@ describe('connect() — full handshake over fakes with real crypto', () => {
       }),
     ])
     await expect(attempt).rejects.toThrow()
+  })
+
+  describe('signaling lost mid-handshake', () => {
+    function startSender(pakeCode?: string) {
+      const { a: signaling } = makeSignalingPair()
+      const { a: connector } = makeConnectorPair()
+      const attempt = connect({
+        role: 'A',
+        roomId: 'room-1',
+        ...(pakeCode ? { pakeCode } : { pairingSecret: S }),
+        signaling,
+        connector,
+        sink: new MemorySink(),
+      })
+      return { signaling, attempt }
+    }
+
+    it('rejects when the room expires before anyone joins', async () => {
+      const { signaling, attempt } = startSender()
+      signaling.onError?.('room-not-found', 'room expired')
+      await expect(attempt).rejects.toThrow(/room expired/)
+    })
+
+    it('rejects when the signaling socket drops while waiting', async () => {
+      const { signaling, attempt } = startSender()
+      signaling.onClose?.()
+      await expect(attempt).rejects.toThrow(/signaling/)
+    })
+
+    // What the sender sees when the receiver mistyped the code: B fails closed
+    // on the envelope and hangs up instead of answering.
+    it.each([undefined, '7-otter-anvil'])(
+      'rejects when the peer leaves without answering (code: %s)',
+      async (pakeCode) => {
+        const { signaling, attempt } = startSender(pakeCode)
+        signaling.onPeerJoined?.()
+        signaling.onPeerLeft?.()
+        await expect(attempt).rejects.toThrow(/other device/)
+      },
+    )
   })
 })

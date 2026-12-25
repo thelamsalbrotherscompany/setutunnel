@@ -42,4 +42,6 @@ export interface SignalingChannel {
   onRelay?: (payload: string) => void
   onPeerJoined?: () => void
   onPeerLeft?: () => void
+  onError?: (code: string, message: string) => void
+  onClose?: () => void
 }
